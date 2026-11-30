@@ -879,8 +879,11 @@ public sealed class FriendFeature : IGameFeature
             gifted++;
         }
 
+        var passTasks = new List<KeyValuePair<uint, int>>();
+        TwinBirthdayPass.Record(player, 62, gifted, passTasks);
         WriteState(player, state);
         _ctx.Store.Save(player);
+        GameNotify.PushTaskValues(session, passTasks);
 
         _ctx.LuaCalls.CallClient(session, cmd, new JsonObject());
         if (gifted > 0)

@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using SssjServer.Core;
 using SssjServer.Game.Config;
 
@@ -20,9 +20,10 @@ public sealed class GameFeatureContext
     private readonly Action<PlayerLoginHook> _onPrepare;
     private readonly PfRouter _pf;
     private readonly Lazy<Handlers.PledgeTimeProgress> _pledgeTimes;
-    internal event Action<ClientSession, Player>? BeforeCafeDownload;
-    internal void PrepareCafeDownload(ClientSession session, Player player)
-        => BeforeCafeDownload?.Invoke(session, player);
+    internal event Func<ClientSession, Player, bool>? BeforeCafeDownload;
+    internal bool PrepareCafeDownload(ClientSession session, Player player)
+        => BeforeCafeDownload is null || BeforeCafeDownload.GetInvocationList()
+            .Cast<Func<ClientSession, Player, bool>>().All(hook => hook(session, player));
 
     internal GameFeatureContext(
         ServerOptions options,
@@ -67,6 +68,12 @@ public sealed class GameFeatureContext
     public PlayerStore Store { get; }
     public World World { get; }
     internal Handlers.PledgeTimeProgress PledgeTimes => _pledgeTimes.Value;
+    internal Handlers.RuneFeature? RuneGrowth { get; set; }
+    internal Handlers.CafePetFeature? CafePets { get; set; }
+    internal Handlers.MissionFeature? MissionAwards { get; set; }
+    internal Handlers.ActivityAchieveFeature? ActivityAwards { get; set; }
+    internal Handlers.CafeRandomEvents? CafeEvents { get; set; }
+    internal Handlers.WeaponPartsRefitFeature? PartsRefit { get; set; }
 
     /// <summary>LuaCall / 字符串命令路由（<c>CallClient</c> / <c>CallClientFunction</c> 用它回包）。</summary>
     public LuaCallRouter LuaCalls { get; }

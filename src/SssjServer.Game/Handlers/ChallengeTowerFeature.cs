@@ -99,6 +99,12 @@ public sealed class ChallengeTowerFeature : IGameFeature
     private GameFeatureContext _ctx = null!;
     private ChallengeTable _table = ChallengeTable.Empty;
     private TwentyFirstTowerHandler _restoredTower = null!;
+    private TwentyFirstTowerHandler _tower20 = null!;
+    private TwentyFirstTowerHandler _tower19 = null!;
+    private TwentyFirstTowerHandler _tower18 = null!;
+    private TwentyFirstTowerHandler _tower16 = null!;
+    private readonly Dictionary<int, TwentyFirstTowerHandler> _earlierTowers = new();
+    private TwentyFirstTowerHandler _tower17 = null!;
     private ChallengeRuns _runs = null!;
     private ChallengeSeasons _seasons = null!;
 
@@ -108,9 +114,21 @@ public sealed class ChallengeTowerFeature : IGameFeature
     {
         _ctx = ctx;
         _restoredTower = new TwentyFirstTowerHandler(ctx);
+        _tower20 = new TwentyFirstTowerHandler(ctx, 20);
+        _tower19 = new TwentyFirstTowerHandler(ctx, 19);
+        _tower18 = new TwentyFirstTowerHandler(ctx, 18);
+        _tower17 = new TwentyFirstTowerHandler(ctx, 17);
+        _tower16 = new TwentyFirstTowerHandler(ctx, 16);
+        for (int tower = 1; tower <= 15; tower++)
+            _earlierTowers.Add(tower, new TwentyFirstTowerHandler(ctx, tower));
+        foreach (int command in Enumerable.Range(61, 9).Concat([176, 191, 192, 193]))
+            ctx.MapLuaCall(command, OnHistoricTowerCommand);
+        ctx.MapLuaCall(527, (session, cmd, param) => TwentyFirstTowerHandler.IsSkillFor(param, 20)
+            ? _tower20.UpgradeSkill(session, cmd, param) : _restoredTower.UpgradeSkill(session, cmd, param));
         _table = ChallengeTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory));
         _seasons = new ChallengeSeasons(ctx.Store, _table, Path.GetFullPath(ctx.Options.SettingDirectory));
         _runs = new ChallengeRuns(ctx, _table, _seasons);
+        new WarChessActReplay(ctx).Install();
         ctx.MapFunction("ChallengeCancel", _runs.Cancel);
         ctx.MapFunction("GameRankMsg", OnRank);
         ctx.OnPlayerPrepare((session, player) =>
@@ -127,6 +145,31 @@ public sealed class ChallengeTowerFeature : IGameFeature
         ctx.MapLuaCall(CmdExitSave, OnExitSave);
     }
 
+    private Task OnHistoricTowerCommand(ClientSession session, int cmd, JsonNode? value)
+    {
+        if (value is not JsonObject request || session.Tag is not Player player) return Task.CompletedTask;
+        if (cmd is 191 or 192 or 193)
+        {
+            var pet = _earlierTowers.Values.Select(handler => handler.Nodes?.Pet)
+                .FirstOrDefault(pet => pet is not null && pet.IsOwned(player, request));
+            return cmd switch
+            {
+                191 => pet?.AddExp(session, cmd, request) ?? Task.CompletedTask,
+                192 => pet?.ChangeWeapon(session, cmd, request) ?? Task.CompletedTask,
+                _ => pet?.UpgradeSkill(session, cmd, request) ?? Task.CompletedTask,
+            };
+        }
+        string key = cmd switch { <= 63 => "nTowerId", 176 => "activeId", _ => "TowerId" };
+        if (!int.TryParse(request[key]?.ToString(), out int id) || !_earlierTowers.TryGetValue(id, out var tower))
+            return Task.CompletedTask;
+        return cmd switch
+        {
+            <= 63 => tower.Swimwear?.Handle(session, cmd, request) ?? Task.CompletedTask,
+            176 => tower.Nodes?.Claim(session, cmd) ?? Task.CompletedTask,
+            _ => tower.Roguelike?.Handle(session, cmd, request) ?? Task.CompletedTask,
+        };
+    }
+
     // ================================================================ 53 取塔信息
 
     /// <summary>
@@ -137,6 +180,13 @@ public sealed class ChallengeTowerFeature : IGameFeature
     /// </summary>
     internal Task OnGetTower(ClientSession session, int cmd, JsonNode? param)
     {
+        foreach (var (id, handler) in _earlierTowers)
+            if (TwentyFirstTowerHandler.IsGet(param, id)) return handler.Get(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsGet(param, 16)) return _tower16.Get(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsGet(param, 17)) return _tower17.Get(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsGet(param, 18)) return _tower18.Get(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsGet(param, 19)) return _tower19.Get(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsGet(param, 20)) return _tower20.Get(session, cmd, param);
         if (TwentyFirstTowerHandler.IsGet(param)) return _restoredTower.Get(session, cmd, param);
         if (session.Tag is not Player player)
             return Task.CompletedTask;
@@ -151,7 +201,7 @@ public sealed class ChallengeTowerFeature : IGameFeature
             _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["ActivityType"] = ActivityTypeChallenge, ["nError"] = ErrGeneric });
             return Task.CompletedTask;
         }
-        int week = _table.CurrentWeekIndex(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        int week = _seasons.Current.Content;
         int total = player.GetTask(ChallengeTable.Group, ChallengeTable.TaskTotalScore);
 
         Log.Info($"[session {session.Id}] Activities_GetTower(53) 排行塔：第 {week} 期"
@@ -194,7 +244,14 @@ public sealed class ChallengeTowerFeature : IGameFeature
     /// </summary>
     internal Task OnEnterTower(ClientSession session, int cmd, JsonNode? param)
     {
-        if (TwentyFirstTowerHandler.IsRun(param)) return _restoredTower.Enter(session, cmd, param);
+        foreach (var (id, handler) in _earlierTowers)
+            if (TwentyFirstTowerHandler.IsEntry(param, id)) return handler.Enter(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsEntry(param, 16)) return _tower16.Enter(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsEntry(param, 17)) return _tower17.Enter(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsEntry(param, 18)) return _tower18.Enter(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsEntry(param, 19)) return _tower19.Enter(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsEntry(param, 20)) return _tower20.Enter(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsEntry(param)) return _restoredTower.Enter(session, cmd, param);
         if (session.Tag is not Player)
             return Task.CompletedTask;
 
@@ -230,6 +287,13 @@ public sealed class ChallengeTowerFeature : IGameFeature
     /// </summary>
     internal Task OnPassTower(ClientSession session, int cmd, JsonNode? param)
     {
+        foreach (var (id, handler) in _earlierTowers)
+            if (TwentyFirstTowerHandler.IsRun(param, id)) return handler.Pass(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 16)) return _tower16.Pass(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 17)) return _tower17.Pass(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 18)) return _tower18.Pass(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 19)) return _tower19.Pass(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 20)) return _tower20.Pass(session, cmd, param);
         if (TwentyFirstTowerHandler.IsRun(param)) return _restoredTower.Pass(session, cmd, param);
         if (session.Tag is not Player player)
             return Task.CompletedTask;
@@ -268,6 +332,13 @@ public sealed class ChallengeTowerFeature : IGameFeature
     /// </summary>
     internal Task OnFailTower(ClientSession session, int cmd, JsonNode? param)
     {
+        foreach (var (id, handler) in _earlierTowers)
+            if (TwentyFirstTowerHandler.IsRun(param, id)) return handler.Fail(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 16)) return _tower16.Fail(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 17)) return _tower17.Fail(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 18)) return _tower18.Fail(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 19)) return _tower19.Fail(session, cmd, param);
+        if (TwentyFirstTowerHandler.IsRun(param, 20)) return _tower20.Fail(session, cmd, param);
         if (TwentyFirstTowerHandler.IsRun(param)) return _restoredTower.Fail(session, cmd, param);
         Log.Info($"[session {session.Id}] Activities_FailTower(56) 收到"
                + "（排行塔链路本不该走这条，按原厂回空包）");

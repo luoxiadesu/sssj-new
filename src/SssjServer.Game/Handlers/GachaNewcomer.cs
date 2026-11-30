@@ -97,6 +97,8 @@ public sealed partial class GachaFeature
         var spend = TrySpend(player, pool, true, confirmedAt);
         if (!spend.Ok) { Fail(ErrNoLast); return true; }
         var payment = paymentBefore.After(player);
+        BirthdayProgress.Supply(_ctx.Missions, player, payment, spend.ChangedMoney,
+            spend.ChangedItems.Count > 0, 1500, spend.ChangedTasks);
         var granted = new RewardGrantResult();
         var claimedAwards = (JsonArray)payload["tbAwards"]!;
         for (int i = 0; i < cards.Count; i++)
@@ -120,7 +122,7 @@ public sealed partial class GachaFeature
         GameNotify.PushMoney(session, player, spend.ChangedMoney);
         if (spend.ChangedItems.Count > 0) GameNotify.PushItems(session, spend.ChangedItems);
         GameNotify.PushRewards(session, player, granted);
-        GameNotify.PushTaskValues(session, TaskDeltaOf(player, pool));
+        GameNotify.PushTaskValues(session, spend.ChangedTasks.Concat(TaskDeltaOf(player, pool)));
         Reply(session, FnGetLastGacha, payload);
         return true;
     }

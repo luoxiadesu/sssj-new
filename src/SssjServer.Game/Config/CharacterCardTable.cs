@@ -26,15 +26,11 @@ public sealed class CharacterCardTemplate
     /// <summary>星级（<c>Rarity</c> 列）。实测与 <c>L</c> 一致，但语义不同，各自保留。</summary>
     public int Rarity { get; init; }
 
-    /// <summary>
-    /// 武器类型（<c>WeaponType</c> 列，值域 1..5）。
-    ///
-    /// ★ 本字段是**突破配置的 key 的一半**：
-    /// <c>CharacterCardBreak.Type = WeaponType * 10 + Rarity</c>
-    /// （<see cref="CardTable.BreakTypeOf"/>，269/269 程序化验证过，
-    /// 见 <c>work/gap-analysis.md</c> §2.4②）。
-    /// </summary>
+    /// <summary>武器类型，仅用于武器分类，不推算突破材料。</summary>
     public int WeaponType { get; init; }
+
+    /// <summary>客户端卡模板的显式突破配置键，包含特殊类型 141..541。</summary>
+    public int BreakType { get; init; }
 
     /// <summary>
     /// 属性（<c>AttributeType</c> 列）—— 决定「哪种经验素材能享受 1.5 倍加成」。
@@ -235,6 +231,7 @@ public sealed class CharacterCardTable
                 L = (uint)l,
                 Rarity = raw.Int(row, "Rarity"),
                 WeaponType = raw.Int(row, "WeaponType"),
+                BreakType = raw.Int(row, "BreakType"),
                 AttributeType = raw.Int(row, "AttributeType"),
                 ExpType = raw.Int(row, "ExpType", 1),
                 DescriptionIndex = raw.Str(row, "DescriptionIndex"),

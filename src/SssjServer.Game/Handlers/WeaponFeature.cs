@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using SssjServer.Core;
 using SssjServer.Game.Config;
 
@@ -34,19 +34,10 @@ namespace SssjServer.Game.Handlers;
 /// <para><b>3. 武器的经验列是 <c>NeedExp3</c></b></para>
 /// 见 <see cref="WeaponTable"/> 的类注释（取证文档写 <c>NeedExp2</c> 是错的）。
 ///
-/// <para><b>4. 已实现 / 未实现</b></para>
-/// <list type="table">
-///   <item><term>nCmd 0 打造</term><description>★ **不实现**（论证见 <see cref="OnForge"/>）：
-///     客户端 5 个发送点里 4 个被注释，仅剩的 `UI_WeaponSystemNEW.lua:805` 属抽卡式「武器池」，
-///     依赖未取证的 `WeaponPool` 档期表。收到只记日志 + 回错误码，不静默。</description></item>
-///   <item><term>nCmd 1 强化</term><description>✅ 吃素材武器的经验 → 升级</description></item>
-///   <item><term>nCmd 2 分解</term><description>✅ 折金币 + 按万分比返材料</description></item>
-///   <item><term>nCmd 3 突破</term><description>✅ 扣货币 + 提升等级上限</description></item>
-///   <item><term>nCmd 4/5 校准</term><description>✅ 回执（重铸技能的随机池未取证，
-///     只保证不卡遮罩、界面能刷新；见 <see cref="OnRecast"/>）</description></item>
-/// </list>
+/// <para>强化、分解、突破与校准已接入；补给由 WeaponForgeFeature 协处理。</para>
+/// <para>校准使用用户授权的本地均匀等级策略，详见 docs/weapon-calibration.md。</para>
 /// </summary>
-public sealed class WeaponFeature : IGameFeature
+public sealed partial class WeaponFeature : IGameFeature
 {
     /// <summary>下行入口（`S2CCall.lua:152` <c>S2C.WeaponLogicMsg</c>）。</summary>
     public const string Function = "WeaponLogicMsg";
@@ -101,6 +92,10 @@ public sealed class WeaponFeature : IGameFeature
         _ctx = ctx;
         string dir = Path.GetFullPath(ctx.Options.SettingDirectory);
         _weapons = WeaponTable.Load(dir);
+        _calibration = WeaponCalibrationTable.Load(dir);
+        ctx.Rewards.WeaponCalibration = _calibration;
+        ctx.OnPlayerPrepare(PrepareWeaponSkills);
+        InstallLocalCalibration(ctx,dir);
         // 分解返还复用角色卡域那套 ItemRarityItem 解析（武器取第 2 组，见 DecomposeParamGroup）
         _cards = CardTable.Load(dir);
         ctx.MapFunction(Function, OnCommand);
@@ -116,16 +111,19 @@ public sealed class WeaponFeature : IGameFeature
         var obj = param as JsonObject;
         int cmd = ReadInt(obj?["nCmd"], -1);
 
-        return cmd switch
+        lock (player)
         {
-            CmdForge => OnForge(session, player, obj),
-            CmdStrong => OnStrong(session, player, obj),
-            CmdDecompose => OnDecompose(session, player, obj),
-            CmdBreak => OnBreak(session, player, obj),
-            CmdRecast => OnRecast(session, player, obj),
-            CmdRecastChoose => OnRecastChoose(session, player, obj),
-            _ => Unknown(session, cmd, param),
-        };
+            return cmd switch
+            {
+                CmdForge => OnForge(session, player, obj),
+                CmdStrong => OnStrong(session, player, obj),
+                CmdDecompose => OnDecompose(session, player, obj),
+                CmdBreak => OnBreak(session, player, obj),
+                CmdRecast => OnRecast(session, player, obj),
+                CmdRecastChoose => OnRecastChoose(session, player, obj),
+                _ => Unknown(session, cmd, param),
+            };
+        }
     }
 
     // ================= nCmd 0：打造（★ 已由 WeaponForgeFeature 实现）=================
@@ -186,126 +184,7 @@ public sealed class WeaponFeature : IGameFeature
     /// 升级推演走 <see cref="WeaponTable.DestLevel"/>（保留余额、撞上限仍累加）。
     /// </summary>
     private Task OnStrong(ClientSession session, Player player, JsonObject? param)
-    {
-        uint guid = (uint)ReadInt(param?["nGuid"]);
-        var target = FindWeapon(player, guid);
-        if (target is null)
-        {
-            Fail(session, CmdStrong, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 强化：guid={guid} 不是玩家的武器");
-            return Task.CompletedTask;
-        }
-
-        var tpl = _weapons.Find(target.Detail, target.Particular, target.Level);
-        if (tpl is null)
-        {
-            Fail(session, CmdStrong, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 强化：武器 {Describe(target)} 不在 Weapon.txt 里");
-            return Task.CompletedTask;
-        }
-
-        // The client sends [guid, count] pairs. Reject malformed entries as a
-        // whole: the shared permissive reader otherwise silently drops them.
-        if (param?["tbGuid"] is not JsonArray raw || raw.Count == 0 || raw.Any(el =>
-                el is not JsonArray row || row.Count != 2 ||
-                !uint.TryParse(row[0]?.ToString(), out uint id) || id == 0 ||
-                !int.TryParse(row[1]?.ToString(), out int n) || n <= 0))
-        {
-            Fail(session, CmdStrong, ErrGeneric);
-            return Task.CompletedTask;
-        }
-        var mats = ReadGuidCountList(raw);
-        int maxLevel = _weapons.MaxLevel(tpl.Rarity, (int)target.BreakLevel);
-        long addExp = 0;
-        long gold = 0;
-        var consumed = new List<(Item Item, uint Count)>();
-        var seen = new HashSet<uint>();
-
-        foreach (var (matGuid, count) in mats)
-        {
-            var mat = player.Items.FirstOrDefault(i => i.Guid == matGuid);
-            if (matGuid == guid || !seen.Add(matGuid) || mat is null ||
-                mat.LockOn != 0 || mat.Count < count)
-            {
-                Fail(session, CmdStrong, ErrGeneric);
-                return Task.CompletedTask;
-            }
-
-            if (mat.Genre == 7 && mat.Detail == 3)
-            {
-                var material = _ctx.ItemTemplates.Get(mat.Genre, mat.Detail, mat.Particular, mat.Level);
-                if (material is null || !int.TryParse(material.ExtParam1, out int exp) || exp <= 0 ||
-                    !int.TryParse(material.ExtParam2, out int cost) || cost < 0)
-                {
-                    Fail(session, CmdStrong, ErrGeneric);
-                    return Task.CompletedTask;
-                }
-                // UI_Updatebox: experience = ExtParam1, gold = ExtParam2, per unit.
-                addExp += (long)exp * count;
-                gold += (long)cost * count;
-            }
-            else if (mat.Genre == WeaponTable.WeaponGenre && count == 1)
-            {
-                var matTpl = _weapons.Find(mat.Detail, mat.Particular, mat.Level);
-                if (matTpl is null || mat.OwnGuid != 0 ||
-                    player.Formations.Any(f => f.Slots.Any(slot => slot.WeaponGuid == matGuid)))
-                {
-                    Fail(session, CmdStrong, ErrGeneric);
-                    return Task.CompletedTask;
-                }
-                // WeaponCommon:GetWeaponGiveExp/GetWeaponGiveGold, used by manual selection.
-                addExp += _weapons.RarityExp(matTpl.Rarity) +
-                    (long)Math.Floor(Math.Min(_weapons.SumExpBelow((int)mat.EnhanceLevel) * 0.3, 150000));
-                gold += _weapons.RarityExp(matTpl.Rarity);
-            }
-            else
-            {
-                Fail(session, CmdStrong, ErrGeneric);
-                return Task.CompletedTask;
-            }
-            consumed.Add((mat, (uint)count));
-        }
-
-        if (addExp <= 0 || addExp > int.MaxValue - (long)target.EnhanceExp ||
-            gold > int.MaxValue || player.GetMoney(GoldMoneyId) < gold)
-        {
-            Fail(session, CmdStrong, ErrGeneric);
-            return Task.CompletedTask;
-        }
-
-        int oldLevel = (int)target.EnhanceLevel;
-        int oldExp = (int)target.EnhanceExp;
-        var (newLevel, newExp) = _weapons.DestLevel(oldLevel, oldExp, (int)addExp, maxLevel);
-
-        target.EnhanceLevel = (uint)newLevel;
-        target.EnhanceExp = (uint)newExp;
-        var removed = new List<Item>();
-        var changed = new List<Item> { target };
-        foreach (var (mat, count) in consumed)
-        {
-            mat.Count -= count;
-            if (mat.Count == 0)
-            {
-                player.Items.Remove(mat);
-                removed.Add(mat);
-            }
-            else
-                changed.Add(mat);
-        }
-        player.AddMoney(GoldMoneyId, -(int)gold);
-        _ctx.Store.Save(player);
-
-        GameNotify.PushItemsRemoved(session, removed);
-        GameNotify.PushItems(session, changed);
-        if (gold > 0)
-            GameNotify.PushMoney(session, player, GoldMoneyId);
-        Ok(session, CmdStrong);
-
-        Log.Info($"[session {session.Id}] WeaponLogicMsg 强化 {Describe(target)}：" +
-                 $"吃掉 {consumed.Count} 把素材（+{addExp} 经验、消耗 {gold} 晶币）→ " +
-                 $"LV{oldLevel}({oldExp}) → LV{newLevel}({newExp})，上限 {maxLevel}");
-        return Task.CompletedTask;
-    }
+        => StrongTransaction(session,player,param);
 
     // ================= nCmd 2：分解 =================
 
@@ -321,65 +200,7 @@ public sealed class WeaponFeature : IGameFeature
     /// 客户端 `#nil` 抛异常 —— 见类注释 §1。
     /// </summary>
     private Task OnDecompose(ClientSession session, Player player, JsonObject? param)
-    {
-        var guids = ReadGuidList(param?["tbGuid"]);
-        if (guids.Count == 0)
-        {
-            Fail(session, CmdDecompose, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 分解：guid 列表为空");
-            return Task.CompletedTask;
-        }
-
-        long gold = 0;
-        var removed = new List<Item>();
-        var returned = new List<int[]>();
-
-        foreach (uint guid in guids)
-        {
-            var w = FindWeapon(player, guid);
-            if (w is null || w.LockOn != 0)
-                continue;
-            var tpl = _weapons.Find(w.Detail, w.Particular, w.Level);
-            if (tpl is null)
-                continue;
-
-            gold += DecomposeGold((int)w.EnhanceLevel, tpl.Rarity);
-            foreach (var item in _cards.DecomposeItems(tpl.Rarity, DecomposeParamGroup))
-                returned.Add(new[] { (int)item.G, (int)item.D, (int)item.P, (int)item.L, item.N });
-
-            player.Items.Remove(w);
-            removed.Add(w);
-        }
-
-        if (removed.Count == 0)
-        {
-            Fail(session, CmdDecompose, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 分解：{guids.Count} 个 guid 一个都不可分解");
-            return Task.CompletedTask;
-        }
-
-        var granted = new RewardGrantResult();
-        if (gold > 0)
-            _ctx.Rewards.Grant(player, new[] { new[] { 15, 1, 1, 1, (int)gold } }, RewardSource.Extra, granted);
-        if (returned.Count > 0)
-            _ctx.Rewards.Grant(player, returned, RewardSource.Extra, granted);
-
-        _ctx.Store.Save(player);
-
-        GameNotify.PushItemsRemoved(session, removed);
-        GameNotify.PushRewards(session, player, granted);
-
-        // ★ tbParam = [gold, [[G,D,P,L,N],…]]，**第 2 项无条件给**（可空数组）
-        var items = new JsonArray();
-        foreach (var r in returned)
-            items.Add(new JsonArray(r[0], r[1], r[2], r[3], r[4]));
-
-        Reply(session, CmdDecompose, new JsonArray((int)gold, items));
-
-        Log.Info($"[session {session.Id}] WeaponLogicMsg 分解 {removed.Count} 把武器：" +
-                 $"金币 +{gold}、返还材料 {returned.Count} 项（{granted.Describe()}）");
-        return Task.CompletedTask;
-    }
+        => DecomposeTransaction(session,player,param);
 
     /// <summary>
     /// 分解金币：<c>floor(累计经验 * Param2[0] + 稀有度 * Param2[1])</c>。
@@ -406,168 +227,14 @@ public sealed class WeaponFeature : IGameFeature
     /// （n = 当前已突破次数 + 1）。次数用尽时 <see cref="WeaponTable.BreakCostFor"/> 返回 null ⇒ 拒绝。
     /// </summary>
     private Task OnBreak(ClientSession session, Player player, JsonObject? param)
-    {
-        uint guid = (uint)ReadInt(param?["nGuid"]);
-        var target = FindWeapon(player, guid);
-        if (target is null)
-        {
-            Fail(session, CmdBreak, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 突破：guid={guid} 不是玩家的武器");
-            return Task.CompletedTask;
-        }
+        => BreakTransaction(session,player,param);
 
-        var tpl = _weapons.Find(target.Detail, target.Particular, target.Level);
-        if (tpl is null)
-        {
-            Fail(session, CmdBreak, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 突破：{Describe(target)} 不在 Weapon.txt 里");
-            return Task.CompletedTask;
-        }
-
-        int breakLevel = (int)target.BreakLevel;
-        int breakMax = _weapons.BreakNumFor(tpl.Rarity);
-        if (breakLevel >= breakMax)
-        {
-            Fail(session, CmdBreak, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 突破：{Describe(target)} 已突破满" +
-                     $"（{breakLevel}/{breakMax}）");
-            return Task.CompletedTask;
-        }
-
-        var cost = _weapons.BreakCostFor(tpl.Rarity, breakLevel);
-        if (cost is null)
-        {
-            Fail(session, CmdBreak, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 突破：Rarity {tpl.Rarity} 第 {breakLevel + 1} 次无消耗配置");
-            return Task.CompletedTask;
-        }
-
-        // ★ 突破前应达到当前等级上限（客户端本地也会拦，这里是服务端兜底）
-        int curMax = _weapons.MaxLevel(tpl.Rarity, breakLevel);
-        if (target.EnhanceLevel < curMax)
-        {
-            Fail(session, CmdBreak, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 突破：{Describe(target)} " +
-                     $"等级 {target.EnhanceLevel} 未达上限 {curMax}");
-            return Task.CompletedTask;
-        }
-
-        // WeaponBreak.BreakItem is a required COUNT, not an item template id.
-        // UI_Updatebox allows identical weapons or WeaponCommon's universal weapon.
-        if (param?["tbGuid"] is not JsonArray raw || raw.Count == 0 || raw.Any(el =>
-                el is not JsonArray row || row.Count != 2 ||
-                !uint.TryParse(row[0]?.ToString(), out uint id) || id == 0 ||
-                !int.TryParse(row[1]?.ToString(), out int n) || n != 1))
-        {
-            Fail(session, CmdBreak, ErrGeneric);
-            return Task.CompletedTask;
-        }
-        var materials = ReadGuidCountList(raw);
-        var removed = new List<Item>();
-        var seen = new HashSet<uint>();
-        foreach (var (materialGuid, _) in materials)
-        {
-            var material = FindWeapon(player, materialGuid);
-            bool same = material is not null && material.Detail == target.Detail &&
-                material.Particular == target.Particular && material.Level == target.Level;
-            bool universal = material is not null && material.Detail == 2 && material.Level == 1 &&
-                material.Particular == (tpl.Rarity > 3 ? 10000u : 10001u);
-            if (material is null || materialGuid == guid || !seen.Add(materialGuid) ||
-                material.Count != 1 || material.LockOn != 0 || material.OwnGuid != 0 ||
-                (!same && !universal) ||
-                player.Formations.Any(f => f.Slots.Any(slot => slot.WeaponGuid == materialGuid)))
-            {
-                Fail(session, CmdBreak, ErrGeneric);
-                return Task.CompletedTask;
-            }
-            removed.Add(material);
-        }
-        if (removed.Count != cost.BreakItem || cost.BreakItem <= 0)
-        {
-            Fail(session, CmdBreak, ErrGeneric);
-            return Task.CompletedTask;
-        }
-
-        if (cost.CurrencyCount > 0)
-        {
-            long have = player.GetMoney(cost.CurrencyId);
-            if (have < cost.CurrencyCount)
-            {
-                Fail(session, CmdBreak, ErrGeneric);
-                Log.Warn($"[session {session.Id}] WeaponLogicMsg 突破：货币 {cost.CurrencyId} 不足" +
-                         $"（有 {have}、要 {cost.CurrencyCount}）");
-                return Task.CompletedTask;
-            }
-            player.AddMoney(cost.CurrencyId, -cost.CurrencyCount);
-        }
-
-        foreach (var material in removed)
-            player.Items.Remove(material);
-        target.BreakLevel = (uint)(breakLevel + 1);
-        int newMax = _weapons.MaxLevel(tpl.Rarity, breakLevel + 1);
-        _ctx.Store.Save(player);
-
-        if (cost.CurrencyCount > 0)
-            GameNotify.PushMoney(session, player, cost.CurrencyId);
-        GameNotify.PushItemsRemoved(session, removed);
-        GameNotify.PushItem(session, target);
-        Ok(session, CmdBreak);
-
-        Log.Info($"[session {session.Id}] WeaponLogicMsg 突破 {Describe(target)}：" +
-                 $"{breakLevel} → {breakLevel + 1} 次（上限 {curMax} → {newMax}）、" +
-                 $"扣货币 {cost.CurrencyId}×{cost.CurrencyCount}");
-        return Task.CompletedTask;
-    }
-
-    // ================= nCmd 4/5：校准 =================
-
-    /// <summary>
-    /// 校准第一步（掷出一组新的重铸技能）。上行 <c>{nGuid}</c>。
-    ///
-    /// <para><b>★ 只回执，不改数据 —— 这是有意的</b></para>
-    /// 客户端 `UI_WeaponStrong.lua:2808` 的 <c>OnServerRecast</c> 只调
-    /// <c>self:ShowRightPanel()</c>（重绘右侧面板，数据从本地缓存读）。
-    /// 而「掷出什么新技能」需要**重铸技能的随机池 + 权重**，这部分未取证
-    /// （`WeaponRecast*.txt` 一类的表不在本地快照里）。
-    /// ⇒ 现在保证「点了不卡遮罩、面板能刷新」；真正的技能变更留待取证后补。
-    /// 不回包的后果是**卡死遮罩**（`WeaponCommon:SendToServer` 默认挂 <c>Blocking.Show()</c>）。
-    /// </summary>
+    // ================= nCmd 4/5：校准事务，见 WeaponCalibration.cs =================
     private Task OnRecast(ClientSession session, Player player, JsonObject? param)
-    {
-        uint guid = (uint)ReadInt(param?["nGuid"]);
-        if (FindWeapon(player, guid) is null)
-        {
-            Fail(session, CmdRecast, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 校准：guid={guid} 不是玩家的武器");
-            return Task.CompletedTask;
-        }
+        => Calibrate(session, player, param);
 
-        Ok(session, CmdRecast);
-        Log.Info($"[session {session.Id}] WeaponLogicMsg 校准第一步 guid={guid}" +
-                 $"（★ 仅回执解遮罩：重铸技能随机池未取证）");
-        return Task.CompletedTask;
-    }
-
-    /// <summary>
-    /// 校准第二步。上行 <c>{nGuid, nSelect}</c>（1 = 保留旧 / 2 = 换新）。
-    /// 同 <see cref="OnRecast"/>：客户端回调只重绘面板，故仅回执。
-    /// </summary>
     private Task OnRecastChoose(ClientSession session, Player player, JsonObject? param)
-    {
-        uint guid = (uint)ReadInt(param?["nGuid"]);
-        int select = ReadInt(param?["nSelect"]);
-        if (FindWeapon(player, guid) is null)
-        {
-            Fail(session, CmdRecastChoose, ErrGeneric);
-            Log.Warn($"[session {session.Id}] WeaponLogicMsg 校准选择：guid={guid} 不是玩家的武器");
-            return Task.CompletedTask;
-        }
-
-        Ok(session, CmdRecastChoose);
-        Log.Info($"[session {session.Id}] WeaponLogicMsg 校准第二步 guid={guid} " +
-                 $"nSelect={select}（{(select == RecastTakeNew ? "换新" : "保留旧")}，仅回执）");
-        return Task.CompletedTask;
-    }
+        => ChooseCalibration(session, player, param);
 
     private Task Unknown(ClientSession session, int cmd, JsonNode? param)
     {
@@ -584,8 +251,8 @@ public sealed class WeaponFeature : IGameFeature
     {
         if (guid == 0)
             return null;
-        var item = player.Items.FirstOrDefault(i => i.Guid == guid);
-        return item is not null && item.Genre == WeaponTable.WeaponGenre ? item : null;
+        var matches = player.Items.Where(i => i.Guid == guid).Take(2).ToArray();
+        return matches.Length == 1 && matches[0].Genre == WeaponTable.WeaponGenre && matches[0].Count == 1 ? matches[0] : null;
     }
 
     private static string Describe(Item w)

@@ -73,23 +73,27 @@ internal sealed class PledgeTimeProgress
                     string key = $"{girl.GirlId}:{girl.Step}:{task.Id}";
                     var previous = oldRecords?[key] as JsonObject;
                     long clock = Number(previous?["clock"]);
-                    long remainder = Math.Clamp(Number(previous?["seconds"]), 0, 59);
+                    long remainder = Math.Clamp(Number(previous?["seconds"]), 0, 59) * 100
+                        + Math.Clamp(Number(previous?["fraction"]), 0, 99);
+                    long recordedRate = Number(previous?["rate"]);
+                    int previousRate = (int)Math.Clamp(recordedRate > 0 ? recordedRate : 100, 100, 1000);
+                    int currentRate = CafePetBuffEffects.PledgeRate(player, _cafe.SourceDirectory, cfg.StrType);
                     bool wasEligible = Flag(previous?["eligible"]);
                     long nextClock = Math.Max(now, clock);
                     if (previous is not null && clock > 0 && now >= clock && eligible && wasEligible)
                     {
-                        long seconds = checked(now - clock + remainder);
-                        long increment = Math.Min((long)cfg.Count - Math.Max(0, task.Count), seconds / 60);
+                        long seconds = checked((now - clock) * previousRate + remainder);
+                        long increment = Math.Min((long)cfg.Count - Math.Max(0, task.Count), seconds / 6000);
                         if (increment > 0)
                         {
                             task.Count = checked(Math.Max(0, task.Count) + (int)increment);
                             countsChanged = true;
                         }
-                        remainder = task.Count >= cfg.Count ? 0 : seconds % 60;
+                        remainder = task.Count >= cfg.Count ? 0 : seconds % 6000;
                     }
                     else if (previous is not null && !eligible && !wasEligible) nextClock = clock > 0 ? clock : now;
                     if (task.Count < cfg.Count)
-                        records[key] = new JsonObject { ["clock"] = nextClock, ["seconds"] = remainder, ["eligible"] = eligible };
+                        records[key] = new JsonObject { ["clock"] = nextClock, ["seconds"] = remainder / 100, ["fraction"] = remainder % 100, ["rate"] = currentRate, ["eligible"] = eligible };
                 }
             }
             if (countsChanged) player.Extra[PledgeFeature.ExtraKey] = pledge.ToJson();

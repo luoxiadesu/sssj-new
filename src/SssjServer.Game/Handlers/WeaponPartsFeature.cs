@@ -92,8 +92,19 @@ public sealed class WeaponPartsFeature : IGameFeature
     public void Install(GameFeatureContext ctx)
     {
         _ctx = ctx;
-        ctx.MapLuaCall(CmdLoad, OnLoad);
-        ctx.MapLuaCall(CmdChangePlanName, OnChangePlanName);
+        var initialization = new WeaponPartInitialization(WeaponPartTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory)));
+        ctx.Rewards.WeaponParts = initialization;
+        ctx.OnPlayerPrepare((_, player) => initialization.Prepare(player, ctx.Store));
+        ctx.MapLuaCall(CmdLoad, (s, c, p) => InPlayerLock(s, () => OnLoad(s, c, p)));
+        ctx.MapLuaCall(CmdChangePlanName, (s, c, p) => InPlayerLock(s, () => OnChangePlanName(s, c, p)));
+    }
+
+    // Both handlers complete synchronously. Use the same player lock as weapon operations
+    // so swapping a part cannot interleave with another equip transaction.
+    private static Task InPlayerLock(ClientSession session, Func<Task> action)
+    {
+        if (session.Tag is not Player player) return Task.CompletedTask;
+        lock (player) return action();
     }
 
     // ================= 350 装载 / 卸载 =================
@@ -118,9 +129,13 @@ public sealed class WeaponPartsFeature : IGameFeature
             return Task.CompletedTask;
 
         var obj = param as JsonObject;
-        uint weaponGuid = (uint)ReadInt(obj?["nWeaponGuid"]);
-        uint partsGuid = (uint)ReadInt(obj?["nPartsGuid"]);
-        bool load = ReadBool(obj?["bLoad"]);
+        if (!ReadGuid(obj?["nWeaponGuid"], out uint weaponGuid)
+            || !ReadGuid(obj?["nPartsGuid"], out uint partsGuid)
+            || !ReadLoad(obj?["bLoad"], out bool load))
+        {
+            Fail(session, cmd);
+            return Task.CompletedTask;
+        }
 
         var weapon = Find(player, weaponGuid, WeaponGenre);
         var parts = Find(player, partsGuid, PartsGenre);
@@ -144,8 +159,10 @@ public sealed class WeaponPartsFeature : IGameFeature
             return Task.CompletedTask;
         }
 
+        var snapshots = new Dictionary<Item, EquipmentSnapshot>();
+        void Capture(Item item) => snapshots.TryAdd(item, new EquipmentSnapshot(item));
+        Capture(weapon); Capture(parts);
         weapon.Inlay ??= new WeaponInlay();
-        var changed = new List<Item> { weapon, parts };
 
         if (load)
         {
@@ -153,18 +170,24 @@ public sealed class WeaponPartsFeature : IGameFeature
             uint old = GetSlot(weapon.Inlay, slot);
             if (old != 0 && old != partsGuid && Find(player, old, PartsGenre) is { } oldParts)
             {
-                oldParts.OwnGuid = 0;
-                changed.Add(oldParts);
+                // A stale weapon-side link must not detach a part owned by another weapon.
+                if (oldParts.OwnGuid == weaponGuid)
+                {
+                    Capture(oldParts);
+                    oldParts.OwnGuid = 0;
+                }
             }
 
-            // ④ 这个零件如果装在别的武器上，从那边摘掉（含 inlay 侧）
-            if (parts.OwnGuid != 0 && parts.OwnGuid != weaponGuid
-                && Find(player, parts.OwnGuid, WeaponGenre) is { } prevWeapon)
+            // Remove all previous references, even when OwnGuid was missing/stale. This also
+            // repairs duplicate or wrong-slot references to this selected part without
+            // changing any unrelated slot or deleting any item.
+            foreach (var previous in player.Items.Where(i => i.Genre == WeaponGenre && i.Inlay is not null))
             {
-                if (prevWeapon.Inlay is not null && GetSlot(prevWeapon.Inlay, slot) == partsGuid)
+                for (uint previousSlot = SlotBarrel; previousSlot <= SlotGrip; previousSlot++)
                 {
-                    SetSlot(prevWeapon.Inlay, slot, 0);
-                    changed.Add(prevWeapon);
+                    if (GetSlot(previous.Inlay!, previousSlot) != partsGuid) continue;
+                    Capture(previous);
+                    SetSlot(previous.Inlay!, previousSlot, 0);
                 }
             }
 
@@ -180,10 +203,17 @@ public sealed class WeaponPartsFeature : IGameFeature
                 parts.OwnGuid = 0;
         }
 
-        _ctx.Store.Save(player);
+        try { _ctx.Store.SaveRequired(player); }
+        catch (Exception e)
+        {
+            foreach (var snapshot in snapshots.Values) snapshot.Restore();
+            Log.Warn($"Weapon part relationship rolled back: {e.Message}");
+            Fail(session, cmd);
+            return Task.CompletedTask;
+        }
 
         // ★ 先推 pf 1031（客户端 RefreshRefigPnl 从本地缓存重读，§4），再回包
-        GameNotify.PushItems(session, changed);
+        GameNotify.PushItems(session, snapshots.Keys.ToArray());
         // ★ 原样回显（`LuaCall.lua:3596` CallClient(sCmd, tbParam)）；成功**绝不带 nError**
         _ctx.LuaCalls.CallClient(session, cmd, new JsonObject
         {
@@ -207,9 +237,8 @@ public sealed class WeaponPartsFeature : IGameFeature
     ///
     /// ★★ 回包必须是**整张字典**（`OriginalLogic.lua:129` <c>self.tbPlanName = tbParam</c>
     /// 是全量替换）⇒ 只回本次改的那条会把其余名字清空。
-    /// ★ 客户端判据是 <c>if tbParam and CountTB(tbParam) ~= 0</c>（`:128`）
-    /// ⇒ 空字典会被忽略（保留旧值），所以「删名字」这个操作在协议上做不到，
-    /// 只能改成别的名字 —— 与原服行为一致，不是我们的限制。
+    /// 原客户端会忽略空字典，导致最后一个名字无法清空；配套Lua修复允许空表
+    /// 替换本地名字典。失败回包在LuaCall分支拦截，不再把nError当名字保存。
     /// </summary>
     private Task OnChangePlanName(ClientSession session, int cmd, JsonNode? param)
     {
@@ -217,8 +246,13 @@ public sealed class WeaponPartsFeature : IGameFeature
             return Task.CompletedTask;
 
         var obj = param as JsonObject;
-        int id = ReadInt(obj?["id"]);
-        string name = obj?["name"]?.ToString() ?? "";
+        if (obj?["id"] is not JsonValue idValue || !idValue.TryGetValue<int>(out int id)
+            || obj["name"] is not JsonValue nameValue || !nameValue.TryGetValue<string>(out string? name)
+            || name is null)
+        {
+            Fail(session, cmd);
+            return Task.CompletedTask;
+        }
 
         if (id < 1 || id > MaxPlanId)
         {
@@ -234,8 +268,17 @@ public sealed class WeaponPartsFeature : IGameFeature
             names.Remove(id.ToString());
         else
             names[id.ToString()] = name;
+        bool hadNames = player.Extra.TryGetValue(PlanNameKey, out var originalNames);
         SavePlanNames(player, names);
-        _ctx.Store.Save(player);
+        try { _ctx.Store.SaveRequired(player); }
+        catch (Exception e)
+        {
+            if (hadNames) player.Extra[PlanNameKey] = originalNames;
+            else player.Extra.Remove(PlanNameKey);
+            Log.Warn($"Weapon part plan name rolled back: {e.Message}");
+            Fail(session, cmd);
+            return Task.CompletedTask;
+        }
 
         // ★ 回整张字典（键是方案 id 的字符串形式，与客户端 tbPlanName 的用法一致）
         var reply = new JsonObject();
@@ -296,8 +339,8 @@ public sealed class WeaponPartsFeature : IGameFeature
     {
         if (guid == 0)
             return null;
-        var item = player.Items.FirstOrDefault(i => i.Guid == guid);
-        return item is not null && item.Genre == genre ? item : null;
+        var matches = player.Items.Where(i => i.Guid == guid).Take(2).ToArray();
+        return matches.Length == 1 && matches[0].Genre == genre && matches[0].Count == 1 ? matches[0] : null;
     }
 
     private static uint GetSlot(WeaponInlay inlay, uint slot) => slot switch
@@ -333,15 +376,39 @@ public sealed class WeaponPartsFeature : IGameFeature
     private void Fail(ClientSession session, int cmd)
         => _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nError"] = 1 });
 
-    private static int ReadInt(JsonNode? node, int fallback = 0)
-        => node is null ? fallback : int.TryParse(node.ToString(), out var v) ? v : fallback;
-
-    /// <summary>读 bool 上行。★ Lua 的 true/false 经 JSON 过来可能是 bool 也可能是 0/1。</summary>
-    private static bool ReadBool(JsonNode? node)
+    private static bool ReadGuid(JsonNode? node, out uint guid)
     {
-        if (node is null)
-            return false;
-        string s = node.ToString();
-        return s.Equals("true", StringComparison.OrdinalIgnoreCase) || s == "1";
+        guid = 0;
+        return node is JsonValue v && v.TryGetValue<uint>(out guid) && guid > 0;
+    }
+
+    private static bool ReadLoad(JsonNode? node, out bool load)
+    {
+        load = false;
+        if (node is not JsonValue v) return false;
+        if (v.TryGetValue<bool>(out load)) return true;
+        if (v.TryGetValue<int>(out int number) && number is 0 or 1)
+        { load = number == 1; return true; }
+        return false;
+    }
+
+    private sealed class EquipmentSnapshot
+    {
+        private readonly Item _item;
+        private readonly WeaponInlay? _inlay;
+        private readonly uint _barrel, _ammo, _sight, _grip, _owner;
+        public EquipmentSnapshot(Item item)
+        {
+            _item = item; _inlay = item.Inlay; _owner = item.OwnGuid;
+            _barrel = _inlay?.Barrel ?? 0; _ammo = _inlay?.Ammo ?? 0;
+            _sight = _inlay?.Sight ?? 0; _grip = _inlay?.Grip ?? 0;
+        }
+        public void Restore()
+        {
+            _item.Inlay = _inlay; _item.OwnGuid = _owner;
+            if (_inlay is null) return;
+            _inlay.Barrel = _barrel; _inlay.Ammo = _ammo;
+            _inlay.Sight = _sight; _inlay.Grip = _grip;
+        }
     }
 }

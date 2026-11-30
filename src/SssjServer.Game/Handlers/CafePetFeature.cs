@@ -211,8 +211,6 @@ public sealed partial class CafePetFeature : IGameFeature
         new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["OnBuyBoxFood"] = "死代码：唯一调用点 UI_PetFood.lua:21 已被注释，改走商店 20010",
-            ["GetPetMissionAward"] = "需要任务域 BattlePass:GetWeekMissionConfig，跨域未实现",
-            ["GetPawAward"] = "宠物图鉴爪印奖励（NCafePetTour.lua:462），全仓无 GetPawAwardRsp ⇒ 只能不回包",
         };
 
     private GameFeatureContext _ctx = null!;
@@ -242,6 +240,8 @@ public sealed partial class CafePetFeature : IGameFeature
         _table = CafeTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory));
         _tourTable = PetTourTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory));
         ctx.MapFunction(Function, OnCommand);
+        InstallPetExtensions(ctx);
+        ctx.CafePets = this;
     }
 
     // =================================================================
@@ -276,8 +276,9 @@ public sealed partial class CafePetFeature : IGameFeature
         }
 
         var state = CafePetState.Read(player);
-        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        long now = Clock();
 
+        var priorPetTasks = new Dictionary<uint,int>(player.Tasks);
         switch (sCmd)
         {
             case CmdGetCafeFoodNum: OnGetCafeFoodNum(session, player, state, now); break;
@@ -287,12 +288,16 @@ public sealed partial class CafePetFeature : IGameFeature
             case CmdOnBoxFoodDone: OnBoxFoodDone(session, player, state, obj, now); break;
             case CmdOnGiveupPet: OnGiveupPet(session, player, state, obj); break;
             case CmdOnGetGiveupItem: OnGetGiveupItem(session, player, state, obj); break;
-            case CmdOnNewPet: OnNewPet(session, player, state, obj, now); break;
+            case CmdOnNewPet: OnAdoptPetExtended(session, player, state, obj, now); break;
             case CmdChangePetCafeState: OnChangePetCafeState(session, player, state, obj, now); break;
-            case CmdPetGift: OnPetGift(session, player, state, obj); break;
+            case CmdPetGift: OnGiftPetExtended(session, player, state, obj); break;
             case CmdPetRename: OnPetRename(session, player, state, obj); break;
-            case CmdDelPet: OnDelPet(session, player, state, obj, now); break;
+            case CmdDelPet: OnReleasePetExtended(session, player, state, obj, now); break;
             case CmdBuyCafeFood: OnBuyCafeFood(session, player, state, obj, now); break;
+
+            case "LockOnePet": OnLockPet(session, player, state, obj); break;
+            case "GetPetMissionAward": OnClaimPetMission(session, player, state, obj); break;
+            case "GetPawAward": OnClaimPaw(session, player, state, obj); break;
 
             // ---- 远征子系统（CafePetFeature.Tour.cs）----
             case CmdUnLockTourArea: OnUnLockTourArea(session, player, state, obj); break;
@@ -308,6 +313,9 @@ public sealed partial class CafePetFeature : IGameFeature
                 break;
         }
 
+        var petProgressChanged = player.Tasks.Where(t => Player.TaskGroupOf(t.Key) == 18
+            && (!priorPetTasks.TryGetValue(t.Key, out int v) || v != t.Value)).ToList();
+        if (petProgressChanged.Count > 0) GameNotify.PushTaskValues(session, petProgressChanged);
         return Task.CompletedTask;
     }
 
@@ -1216,6 +1224,7 @@ public sealed partial class CafePetFeature : IGameFeature
     internal IReadOnlyCollection<int> SettleFoodPoints(Player player, CafePetState state, long now)
     {
         var changed = new SortedSet<int> { TaskLastCalTime };
+        int beforeFood = TotalFoodSeconds(player);
         int last = player.GetTask(TaskGroup, TaskLastCalTime);
         long elapsed = last > 0 ? now - last : 0;
 
@@ -1246,6 +1255,7 @@ public sealed partial class CafePetFeature : IGameFeature
             }
         }
 
+        RecordPetFood(player, Math.Max(0, beforeFood - TotalFoodSeconds(player)), last, now);
         player.SetTask(TaskGroup, TaskLastCalTime, (int)Math.Min(now, int.MaxValue));
         return changed;
     }
@@ -1337,7 +1347,11 @@ public sealed partial class CafePetFeature : IGameFeature
         if (candidates.Count == 0)
             return null;
 
-        var tpl = candidates[_rng.Next(candidates.Count)];
+        return CreatePet(candidates[_rng.Next(candidates.Count)], provisionalUid, now);
+    }
+
+    private CafePet CreatePet(PetTemplateRow tpl, int provisionalUid, long now)
+    {
         return new CafePet
         {
             Uid = (uint)Math.Max(1, provisionalUid),
@@ -1541,7 +1555,7 @@ public sealed partial class CafePetFeature : IGameFeature
         RspChangePetCafeState,    // :827
         RspPetGift,               // :920
         RspPetRename,             // :943
-        RspUpdatePet,             // :761
+        RspUpdatePet, "LockOnePet", "GetPetMissionAward", "OnRikiTaskChanged", "PetOperationError",             // :761
 
         // ---- 远征子系统（NCafePetTour.lua，均有真实 <sCmd>Rsp）----
         RspUnLockTourArea,        // :63
@@ -1613,6 +1627,7 @@ internal sealed class CafePet
 {
     public uint Uid { get; set; }
     public uint TemplateId { get; set; }
+    public bool Locked { get; set; }
 
     /// <summary>好感经验 —— **当前等级内**的经验，不是累计（见 <see cref="CafePetFeature.AddLoveExp"/>）。</summary>
     public uint Exp { get; set; }
@@ -1643,6 +1658,7 @@ internal sealed class CafePet
     {
         ["uid"] = Uid,
         ["templateid"] = TemplateId,
+        ["ext3"] = Locked ? 1 : 0,
         ["exp"] = Exp,
         ["hot"] = Hot,
         ["name"] = Name,
@@ -1660,6 +1676,7 @@ internal sealed class CafePet
     {
         Uid = (uint)Math.Max(0, CafePetFeature.ReadInt(obj["uid"], 0)),
         TemplateId = (uint)Math.Max(0, CafePetFeature.ReadInt(obj["templateid"], 0)),
+        Locked = CafePetFeature.ReadInt(obj["ext3"], 0) == 1,
         Exp = (uint)Math.Max(0, CafePetFeature.ReadInt(obj["exp"], 0)),
         Hot = (uint)Math.Max(0, CafePetFeature.ReadInt(obj["hot"], 0)),
         Name = obj["name"]?.GetValueKind() == System.Text.Json.JsonValueKind.String

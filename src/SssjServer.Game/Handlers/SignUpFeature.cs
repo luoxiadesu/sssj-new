@@ -45,7 +45,7 @@ namespace SssjServer.Game.Handlers;
 /// 并把「上次签到的那个日历日/月」记在 <see cref="Player.Extra"/>["signup"] 里；
 /// 登录钩子与每次上行前都做一次跨日/跨月重置，避免依赖定时任务。
 /// </summary>
-public sealed class SignUpFeature : IGameFeature
+public sealed class SignUpFeature : IGameFeature, IGamePulseFeature
 {
     /// <summary>上行 sFunction。</summary>
     public const string UpFunction = "SignUpMsg";
@@ -103,6 +103,7 @@ public sealed class SignUpFeature : IGameFeature
     /// <summary><see cref="Player.Extra"/> 里本功能的键。</summary>
     public const string ExtraKey = "signup";
 
+    internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
     private GameFeatureContext _ctx = null!;
     private SignUpTable _table = SignUpTable.Empty;
 
@@ -117,16 +118,22 @@ public sealed class SignUpFeature : IGameFeature
 
         // 登录时做一次跨日/跨月重置并把任务值推给客户端，
         // 否则客户端会拿着上次登录时的「今天已签到」渲染。
-        ctx.OnPlayerLogin((session, player) =>
+        ctx.OnPlayerLogin(ResetAndPublish);
+    }
+    public void OnPlayerPulse(ClientSession session, Player player)
+    {
+        var date=ActivityHubFeature.BusinessTime(Clock());var record=ReadRecord(player);
+        if(ReadInt(record["month"],0)!=date.Month || ReadInt(record["day"],0)!=date.Day || ReadInt(record["year"],date.Year)!=date.Year)
+            ResetAndPublish(session,player);
+    }
+    private void ResetAndPublish(ClientSession session,Player player)
+    {
+        lock(player)
         {
-            var changed = ResetIfNeeded(player);
-            if (changed.Count == 0)
-                return;
-            _ctx.Store.Save(player);
-            GameNotify.PushTaskValues(session, changed);
-            Log.Info($"[session {session.Id}] 签到状态跨日/跨月重置：" +
-                     string.Join(" ", changed.Select(c => $"{Player.TaskIdOf(c.Key)}={c.Value}")));
-        });
+            using var tx=new ActivityMutation(player);
+            try { var changed=ResetIfNeeded(player);_ctx.Store.SaveRequired(player);tx.Commit();if(changed.Count>0){GameNotify.PushTaskValues(session,changed);_ctx.LuaCalls.CallClientFunction(session,DownFunction,new JsonObject {["syncOnly"]=true});} }
+            catch(Exception e){Log.Warn($"Sign calendar rolled back: {e.Message}");}
+        }
     }
 
     // =================================================================
@@ -138,6 +145,7 @@ public sealed class SignUpFeature : IGameFeature
         if (session.Tag is not Player player)
             return Task.CompletedTask;
 
+        if (param is not JsonObject) return SignFailure(session, "签到请求无效");
         int nType = ReadInt(param?["nType"], 0);
         switch (nType)
         {
@@ -169,7 +177,19 @@ public sealed class SignUpFeature : IGameFeature
     ///   所以按客户端 <c>UI_SignActivity.lua:225..243</c> 的同一分支自己判：
     ///   有补签券(9,3,1,2) 扣 1 个，否则扣 50 免费钻；两者都不够则拒绝。
     /// </summary>
-    private Task DoSign(ClientSession session, Player player, bool resign)
+    private Task SignFailure(ClientSession session,string message) {
+        _ctx.LuaCalls.CallClientFunction(session,DownFunction,new JsonObject { ["nType"]=3,["nError"]=1,["bSuccess"]=false,["sError"]=message });return Task.CompletedTask;
+    }
+    private Task DoSign(ClientSession session,Player player,bool resign)
+    {
+        lock(player)
+        {
+            using var tx=new ActivityMutation(player);
+            try { var result=DoSignCore(session,player,resign);tx.Commit();return result; }
+            catch(Exception e){Log.Warn($"Sign reward rolled back: {e.Message}");return SignFailure(session,e is InvalidOperationException?e.Message:"签到未保存，请重试");}
+        }
+    }
+    private Task DoSignCore(ClientSession session, Player player, bool resign)
     {
         foreach (var _ in ResetIfNeeded(player)) { }   // 先重置（返回值稍后统一推）
 
@@ -177,16 +197,23 @@ public sealed class SignUpFeature : IGameFeature
         if (!resign && todaySigned > 0)
         {
             Log.Warn($"[session {session.Id}] 今天已签到（task 20/11001={todaySigned}），忽略重复签到");
-            return Task.CompletedTask;
+            if(MonthDue(player))return MonthOnly(session,player);
+            throw new InvalidOperationException("今日已经签到");
         }
 
-        var (month, _) = SignDay(DateTimeOffset.UtcNow);
-        int newCount = player.GetTask(TaskGroup, TaskMonthCount) + 1;
+        var (month, _) = SignDay(Clock());
+        int previousCount=player.GetTask(TaskGroup,TaskMonthCount);
+        if(previousCount<0)throw new InvalidOperationException("签到次数异常");
+        int newCount=checked(previousCount+1);
         int maxCount = _table.MaxCount(month);
         if (maxCount > 0 && newCount > maxCount)
         {
-            Log.Warn($"[session {session.Id}] 本月签到次数已达配置上限 {maxCount}，不再发奖（仍记次数）");
+            throw new InvalidOperationException("本月签到奖励已全部领取");
         }
+
+        int day=ActivityHubFeature.BusinessTime(Clock()).Day;
+        int missing=day-1-player.GetTask(TaskGroup,TaskMonthCount)+(todaySigned>0?1:0);
+        if(resign && missing<=0)throw new InvalidOperationException("没有可补签的日期");
 
         // ---- 补签扣费（普通签到免费）----
         var costChanges = new List<Item>();
@@ -198,7 +225,7 @@ public sealed class SignUpFeature : IGameFeature
             // 所以这里只能靠服务端日志暴露（正常流程里客户端会先本地拦住）。
             Log.Warn($"[session {session.Id}] 补签失败：既没有补签券(9,3,1,2) 也不够 " +
                      $"{ResignDiamondCost} 免费钻（现有 {player.GetMoney(MoneyType.FreeDiamond)}）");
-            return Task.CompletedTask;
+            throw new InvalidOperationException("补签券或星石不足");
         }
 
         // ---- 记账 ----
@@ -216,14 +243,17 @@ public sealed class SignUpFeature : IGameFeature
             SetTask(TaskTodaySigned, 1);   // 补签不占用「今天已签」
 
         var record = ReadRecord(player);
+        record["year"] = ActivityHubFeature.BusinessTime(Clock()).Year;
         record["month"] = month;
-        record["day"] = SignDay(DateTimeOffset.UtcNow).Day;
+        record["day"] = SignDay(Clock()).Day;
         WriteRecord(player, record);
 
         // ---- 发奖 ----
         var awards = _table.Award(month, newCount);
         var granted = _ctx.Rewards.Grant(player, awards, RewardSource.Extra);
-        _ctx.Store.Save(player);
+        if(!resign)GrantMonth(player,granted,changed);
+        if(player.Money.Values.Any(v=>v<0))throw new OverflowException("Sign reward exceeds currency capacity");
+        _ctx.Store.SaveRequired(player);
 
         // ---- 下行：先任务值（客户端 Refresh 读它），再货币/背包，最后 NormalActivityMsg ----
         GameNotify.PushTaskValues(session, changed);
@@ -252,6 +282,30 @@ public sealed class SignUpFeature : IGameFeature
             ["isRefreshSign"] = true,
         });
         return Task.CompletedTask;
+    }
+
+    private bool MonthDue(Player p)=>p.GetTask(1,36)>=Clock().ToUnixTimeSeconds() && (p.GetTask(20,11004)==0 || p.GetTask(20,11005)==0);
+    private void GrantMonth(Player p,RewardGrantResult granted,List<KeyValuePair<uint,int>> tasks)
+    {
+        if(!MonthDue(p))return;
+        var item=_ctx.ItemTemplates.Get(14,2,1,1)??throw new InvalidDataException("Missing monthly-card configuration");
+        if(!int.TryParse(item.ExtParam2,out int gems) || gems<=0 || !int.TryParse(item.ExtParam3,out int energy) || energy<=0)
+            throw new InvalidDataException("Invalid monthly-card configuration");
+        foreach(var (task,detail,count) in new[] {(11004,2,gems),(11005,4,energy)})
+            if(p.GetTask(20,task)==0)
+            {
+                int money=detail==2?MoneyType.FreeDiamond:MoneyType.Vigour;
+                _=checked(p.GetMoney(money)+count);
+                _ctx.Rewards.Grant(p,new[] {new[] {15,detail,1,1,count}},RewardSource.Extra,granted);
+                p.SetTask(20,task,1);tasks.Add(new(Player.ComposeTaskId(20,task),1));
+            }
+    }
+    private Task MonthOnly(ClientSession session,Player p)
+    {
+        var granted=new RewardGrantResult();var tasks=new List<KeyValuePair<uint,int>>();GrantMonth(p,granted,tasks);_ctx.Store.SaveRequired(p);
+        GameNotify.PushTaskValues(session,tasks);GameNotify.PushRewards(session,p,granted);
+        var awards=new JsonArray();foreach(var a in granted.Rewards)awards.Add(new JsonArray((int)a.Genre,(int)a.Detail,(int)a.Particular,(int)a.Level,(int)a.Count));
+        _ctx.LuaCalls.CallClientFunction(session,DownFunction,new JsonObject {["nType"]=3,["nSubType"]=1,["bSuccess"]=true,["isRefreshSign"]=true,["tbAward"]=awards});return Task.CompletedTask;
     }
 
     // =================================================================
@@ -329,13 +383,14 @@ public sealed class SignUpFeature : IGameFeature
     internal List<KeyValuePair<uint, int>> ResetIfNeeded(Player player)
     {
         var changed = new List<KeyValuePair<uint, int>>();
-        var (month, day) = SignDay(DateTimeOffset.UtcNow);
+        var (month, day) = SignDay(Clock());
         var record = ReadRecord(player);
         int lastMonth = ReadInt(record["month"], 0);
         int lastDay = ReadInt(record["day"], 0);
 
-        bool newDay = lastDay != day || lastMonth != month;
-        bool newMonth = lastMonth != month;
+        int year=ActivityHubFeature.BusinessTime(Clock()).Year;
+        bool newMonth=lastMonth!=month || ReadInt(record["year"],year)!=year;
+        bool newDay=lastDay!=day || newMonth;
 
         void SetTask(int id, int value)
         {
@@ -346,7 +401,7 @@ public sealed class SignUpFeature : IGameFeature
         }
 
         if (newDay)
-            SetTask(TaskTodaySigned, 0);
+        { SetTask(TaskTodaySigned,0);SetTask(11004,0);SetTask(11005,0); }
         if (newMonth)
         {
             SetTask(TaskMonthCount, 0);
@@ -355,10 +410,12 @@ public sealed class SignUpFeature : IGameFeature
 
         if (newDay || newMonth)
         {
+            record["year"] = year;
             record["month"] = month;
             record["day"] = day;
             WriteRecord(player, record);
         }
+        record["year"]=year;WriteRecord(player,record);
         return changed;
     }
 
@@ -366,11 +423,11 @@ public sealed class SignUpFeature : IGameFeature
     /// 「签到用的今天」= 服务器时间减 4 小时后的 (月, 日)。
     /// 口径取证 <c>UI_SignActivityPop.lua:103</c>：<c>local curtime = GetTime() - 4 * 3600</c>，
     /// 随后 <c>os.date("%m"/"%d", curtime)</c> —— 客户端用的是**本地时区**，
-    /// 服务端这里统一用 UTC（本地验收环境 UTC 与设备时区差异只影响「几点换日」，不影响链路）。
+    /// 服务端固定使用北京时间，避免宿主时区造成换日错位。
     /// </summary>
     internal static (int Month, int Day) SignDay(DateTimeOffset now)
     {
-        var t = now.AddSeconds(-DayResetOffsetSeconds).UtcDateTime;
+        var t = ActivityHubFeature.BusinessTime(now);
         return (t.Month, t.Day);
     }
 

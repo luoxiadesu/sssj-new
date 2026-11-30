@@ -38,6 +38,19 @@ internal static class ChapterCombatProgress
             player.SetTask(mission.Group, mission.Id, value);
             changes.Add(new(Player.ComposeTaskId(mission.Group, mission.Id), value));
         }
+        foreach (var mission in missions.Guide.Values)
+        {
+            var target = mission.TargetChapter;
+            if (target.Count != 3 || target[0] != chapter || target[1] != index || target[2] != difficulty)
+                continue;
+
+            int old = player.GetTask(mission.Group, mission.Id);
+            int progress = Math.Max(MissionFeature.ProgressOf(old), MissionFeature.DerivedProgress(player, mission));
+            int value = MissionFeature.ComposeTaskValue(progress, MissionFeature.ClaimedOf(old));
+            if (value == old) continue;
+            player.SetTask(mission.Group, mission.Id, value);
+            changes.Add(new(Player.ComposeTaskId(mission.Group, mission.Id), value));
+        }
         RecordPledge(pledge, player, chapter, index, difficulty, cards, entryPledgeSteps);
         return changes;
     }

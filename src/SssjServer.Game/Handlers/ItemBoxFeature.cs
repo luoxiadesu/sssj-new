@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using SssjServer.Core;
 using SssjServer.Game.Config;
 
@@ -102,103 +102,71 @@ public sealed class ItemBoxFeature : IGameFeature
     /// → <see cref="ItemBoxTable.Roll"/> 抽取 → 扣箱子、发内容 → 推 pf 1031/1032
     /// → 回 GDPL 数组（§1）。
     /// </summary>
-    internal Task OnOpenBox(ClientSession session, int cmd, JsonNode? param)
+    internal Task OnOpenBox(ClientSession session,int cmd,JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        var (gdpl, want, select) = ParseRequest(param);
-        if (gdpl is null)
+        if(session.Tag is not Player player)return Task.CompletedTask;
+        lock(player)return OpenLocked(session,player,cmd,param);
+    }
+    private Task OpenLocked(ClientSession session,Player player,int cmd,JsonNode? param)
+    {
+        var (gdpl,want,select)=ParseRequest(param);
+        if(gdpl is null || want<=0 || select<0)return Fail(session,cmd,"开箱参数无效，请重新打开物品详情");
+        var (g,d,p,l)=gdpl.Value;
+        var tpl=_ctx.ItemTemplates.Get(g,d,p,l);
+        if(tpl is null || tpl.ClassName is not ("ItemBoxAuto" or "ItemBoxBoxAuto" or "ItemBoxHeadFrameAuto" or "IBGiftAuto")
+            || !int.TryParse(tpl.ExtParam1,out int boxId) || boxId<=0 || !_boxes.Has(boxId))
+            return Fail(session,cmd,"该物品的开箱配置尚未补全，物品未消耗");
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var stacks=player.Items.Where(it=>it.Genre==g && it.Detail==d && it.Particular==p && it.Level==l
+            && it.LockOn==0 && it.Count>0 && !tpl.IsExpired(it.CreateTime,now)).OrderBy(it=>it.CreateTime).ThenBy(it=>it.Guid).ToArray();
+        long available=stacks.Sum(it=>(long)it.Count);
+        if(available<=0)return Fail(session,cmd,"没有可开启的物品，或物品已锁定、过期");
+        int times=(int)Math.Min(Math.Min((long)want,MaxOpenPerRequest),available);
+        var choices=_boxes.SelectOf(boxId);
+        if(choices.Count>0)
         {
-            Log.Warn($"[session {session.Id}] ItemBox_Open({cmd}) 参数非法：{param?.ToJsonString()}");
-            ReplyEmpty(session, cmd);
-            return Task.CompletedTask;
+            if(select<1 || select>choices.Count)return Fail(session,cmd,"请先选择要获得的奖励");
+            if(tpl.ClassName=="ItemBoxHeadFrameAuto")times=1;
         }
-
-        var (g, d, p, l) = gdpl.Value;
-        string name = _ctx.ItemTemplates.NameOf(g, d, p, l);
-
-        // ---- 找背包里的箱子 ----
-        var stack = player.Items.FirstOrDefault(
-            it => it.Genre == g && it.Detail == d && it.Particular == p && it.Level == l
-                && it.LockOn == 0 && it.Count > 0);
-        if (stack is null || stack.Count == 0)
+        else if(select!=0)return Fail(session,cmd,"奖励选择已失效，请重新打开物品详情");
+        var rolled=_boxes.Roll(boxId,times,select,_rng);
+        if(rolled.Count==0)return Fail(session,cmd,"本次没有可发放的奖励，物品未消耗");
+        RewardGrantResult granted;
+        var consumed=new List<Item>();
+        using(var mutation=new ActivityMutation(player))
         {
-            Log.Warn($"[session {session.Id}] ItemBox_Open({cmd}) 背包里没有 {name}({g}-{d}-{p}-{l}) ⇒ 拒绝");
-            ReplyEmpty(session, cmd);
-            return Task.CompletedTask;
+            try
+            {
+                int left=times;
+                foreach(var stack in stacks)
+                {
+                    uint take=(uint)Math.Min((long)left,stack.Count);
+                    stack.Count-=take;left-=(int)take;consumed.Add(stack);
+                    if(stack.Count==0)player.Items.Remove(stack);
+                    if(left==0)break;
+                }
+                granted=_ctx.Rewards.Grant(player,rolled,RewardSource.Extra);
+                _ctx.Store.SaveRequired(player);mutation.Commit();
+            }
+            catch(Exception e)
+            {
+                Log.Warn("[itembox] transaction rolled back: "+e.Message);
+                return Fail(session,cmd,"开箱未保存，物品未消耗，请重试");
+            }
         }
-
-        // ---- 复核次数（§4：不信客户端）----
-        int times = Math.Clamp(want, 1, MaxOpenPerRequest);
-        times = Math.Min(times, (int)stack.Count);
-
-        // ---- 找箱子 id（ItemList.ExtParam1）----
-        var tpl = _ctx.ItemTemplates.Get(g, d, p, l);
-        if (tpl is null
-            || !int.TryParse(tpl.ExtParam1, out int boxId)
-            || boxId <= 0
-            || !_boxes.Has(boxId))
-        {
-            Log.Warn($"[session {session.Id}] ItemBox_Open({cmd}) {name} 的 ExtParam1="
-                   + $"\"{tpl?.ExtParam1}\" 查不到箱子 ⇒ 拒绝（道具不扣）");
-            ReplyEmpty(session, cmd);
-            return Task.CompletedTask;
-        }
-
-        // ★ 有 Select 组时客户端强制 num=1（UI_ItemBox.lua:347..353）⇒ 服务端同样收敛，
-        //   否则「选一个 × 10」会发出 10 份玩家没预期的东西。
-        var selects = _boxes.SelectOf(boxId);
-        if (selects.Count > 0 && select > 0)
-            times = 1;
-
-        // ---- 抽取 ----
-        var rolled = _boxes.Roll(boxId, times, select, _rng);
-        if (rolled.Count == 0)
-        {
-            Log.Warn($"[session {session.Id}] ItemBox_Open({cmd}) {name} box {boxId} "
-                   + $"抽取结果为空（times={times} select={select}）⇒ 不扣道具");
-            ReplyEmpty(session, cmd);
-            return Task.CompletedTask;
-        }
-
-        // ---- 扣箱子 ----
-        var removed = new List<Item>();
-        stack.Count -= (uint)times;
-        if (stack.Count == 0)
-        {
-            player.Items.Remove(stack);
-            removed.Add(stack);
-        }
-
-        // ---- 发内容（复用 RewardService：会自动处理礼包套娃 / 皮肤解锁 / 货币折算）----
-        // ★ 用 RewardSource.Extra：第 6 位忽略、100% 发放。
-        //   不能用 FixedAward —— 那会把第 6 位当万分比概率**再抽一次**，
-        //   而 Roll() 出来的已经是「中签结果」⇒ 双重随机会让玩家少拿东西。
-        var granted = _ctx.Rewards.Grant(player, rolled, RewardSource.Extra);
-        _ctx.Store.Save(player);
-
-        // ---- 推送：先推数据再回包 ----
-        GameNotify.PushRewards(session, player, granted);
-        if (removed.Count > 0)
-            GameNotify.PushItemsRemoved(session, removed);
-        else
-            GameNotify.PushItem(session, stack);
-
-        Log.Info($"[session {session.Id}] ItemBox_Open({cmd}) {name} ×{times} → box {boxId}"
-               + (select > 0 ? $" select={select}" : "")
-               + "：" + string.Join('、', rolled.Select(r => string.Join('-', r))));
-
-        // §1：回 GDPL 五元组数组
-        var arr = new JsonArray();
-        foreach (var r in rolled)
-        {
-            var one = new JsonArray();
-            foreach (int v in r)
-                one.Add(v);
-            arr.Add(one);
-        }
-        _ctx.LuaCalls.CallClient(session, cmd, arr);
+        // Publish only after the complete deduction/reward transaction is saved.
+        GameNotify.PushRewards(session,player,granted);
+        foreach(var stack in consumed)
+            if(stack.Count==0)GameNotify.PushItemsRemoved(session,[stack]);else GameNotify.PushItem(session,stack);
+        var awards=new JsonArray();
+        foreach(var reward in rolled){var row=new JsonArray();foreach(int v in reward)row.Add(v);awards.Add(row);}
+        _ctx.LuaCalls.CallClient(session,cmd,awards);
+        return Task.CompletedTask;
+    }
+    private Task Fail(ClientSession session,int cmd,string message)
+    {
+        if(cmd==OpenBoxManualCmd)_ctx.LuaCalls.CallClient(session,cmd,new JsonObject{["nError"]=1,["sError"]=message});
+        else ReplyEmpty(session,cmd);
         return Task.CompletedTask;
     }
 
@@ -235,7 +203,7 @@ public sealed class ItemBoxFeature : IGameFeature
             return (null, 1, 0);
 
         int times = gdpln.Count >= 5 ? ReadInt(gdpln[4], 1) : 1;
-        return (((uint)g, (uint)d, (uint)p, (uint)l), times <= 0 ? 1 : times, select);
+        return (((uint)g, (uint)d, (uint)p, (uint)l), times, select);
     }
 
     private static int ReadInt(JsonNode? node, int fallback = 0)

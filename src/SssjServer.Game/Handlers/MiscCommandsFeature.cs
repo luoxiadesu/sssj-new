@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using SssjServer.Core;
 
 namespace SssjServer.Game.Handlers;
@@ -43,6 +43,7 @@ public sealed class MiscCommandsFeature : IGameFeature
     public const int GirlVigorOffset = 17;
 
     private GameFeatureContext _ctx = null!;
+    internal CafeRandomEvents Events { get; private set; } = null!;
     private GirlMoodRecovery _mood = null!;
 
     public string Name => "杂项常驻（LuaCall 171 随机事件完成 / 240 少女体力 / 353 推送开关）";
@@ -56,6 +57,7 @@ public sealed class MiscCommandsFeature : IGameFeature
     public void Install(GameFeatureContext ctx)
     {
         _ctx = ctx;
+        Events = new CafeRandomEvents(ctx);
         _mood = new GirlMoodRecovery(Path.GetFullPath(ctx.Options.SettingDirectory));
         ctx.OnPlayerPrepare((session, player) =>
         {
@@ -68,35 +70,9 @@ public sealed class MiscCommandsFeature : IGameFeature
 
     // ================================================================ 171
 
-    /// <summary>
-    /// 171 随机事件完成。上行 <c>{}</c>（<c>RandomEvent.lua:314</c> <c>EventComplete()</c>）。
-    ///
-    /// <para><b>回包契约</b></para>
-    /// <code>
-    /// RandomEvent.lua:318  function RandomEvent:OnEventComplete(tbParam)
-    /// :319     if tbParam.ret == false then ... return end   -- ★ 只判 == false
-    /// :323     self:Reward(); self:RefreshEntrustScore()
-    /// </code>
-    /// ⇒ 回 <c>{ret = true}</c> 才会发奖；<c>ret = false</c> 是「服务端拒绝」。
-    /// ★ 注意判据是 <c>== false</c>（**不是** falsy）⇒ 不回包 / 回 <c>{}</c> 时
-    /// <c>tbParam.ret</c> 是 nil、`nil == false` 为假 ⇒ **也会走发奖分支**。
-    /// 但仍然必须回包：不回包客户端连 <c>OnEventComplete</c> 都不会进。
-    ///
-    /// ★ 奖励由**客户端自己**发（<c>self:Reward()</c> 读本地随机事件配置），
-    /// 服务端只做「允许/拒绝」的闸门 —— 这与本仓多数命令相反，别去查发奖表。
-    /// </summary>
+    // Rewards are granted and saved by the server, then displayed by the client.
     internal Task OnEventComplete(ClientSession session, int cmd, JsonNode? param)
-    {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        // 本服不限制随机事件（没有服务端侧的事件状态机）⇒ 一律放行
-        Log.Info($"[session {session.Id}] RequesEventComplete(171) 随机事件完成 → ret=true" +
-                 "（★ 奖励由客户端 RandomEvent:Reward() 自己发，服务端只做闸门）");
-
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["ret"] = true });
-        return Task.CompletedTask;
-    }
+        => Events.Complete(session,cmd,param);
 
     // ================================================================ 240
 

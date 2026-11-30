@@ -40,9 +40,12 @@ public class GirlHeadTouchTests
     }
 
     [Theory]
-    [InlineData(2, 1000, 4599, 2, 1000)]
-    [InlineData(2, 1000, 4600, 3, 4600)]
-    [InlineData(2, 1000, 8201, 4, 8200)]
+    [InlineData(2, 1000, 1004, 2, 1000)]
+    [InlineData(2, 1000, 1005, 3, 1005)]
+    [InlineData(2, 1000, 1011, 4, 1010)]
+    [InlineData(2, 1000, 1015, 5, 0)]
+    [InlineData(0, 1000, 1025, 5, 0)]
+    [InlineData(0, 1000, 999, 0, 1000)]
     [InlineData(2, 1000, 50000, 5, 0)]
     public void RechargePreservesRemainderAndStopsAtCap(int count, int time, int now, int expectedCount, int expectedTime)
     {

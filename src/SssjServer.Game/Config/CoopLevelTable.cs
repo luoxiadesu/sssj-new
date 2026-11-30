@@ -22,10 +22,10 @@ public sealed class CoopLevelTable
     public int MaxDifficulty(int id) => _rows.Values.Where(r => r.Id == id && r.Type == 1 && !r.Hidden)
         .Select(r => r.Difficulty).DefaultIfEmpty(0).Max();
 
-    public bool CanEnter(Player player, uint map, DateTimeOffset now)
+    public bool CanEnter(Player player, uint map, DateTimeOffset now, bool alwaysOpen = false)
     {
         var row = Get(map);
-        if (row is null || row.Type != 1 || row.Hidden || !row.IsOpen(now)) return false;
+        if (row is null || row.Type != 1 || row.Hidden || (!alwaysOpen && !row.IsOpen(now))) return false;
         int unlocked = Math.Clamp(player.GetTask(38, row.Id + 1), 1, Math.Max(1, MaxDifficulty(row.Id)));
         return row.Difficulty <= unlocked;
     }

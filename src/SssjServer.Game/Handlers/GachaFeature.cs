@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using SssjServer.Core;
 using SssjServer.Game.Config;
@@ -156,6 +156,12 @@ public sealed partial class GachaFeature : IGameFeature, IGamePulseFeature
         });
 
         ctx.MapFunction(FnLottery, OnLottery);
+        if (ctx.Store.IsPhone)
+        {
+            ctx.MapFunction("GetFirstGacha", OnPhoneFirstDraw);
+            ctx.OnPlayerLogin((session, player) =>
+                ctx.LuaCalls.CallClientFunction(session, "PhoneStarterDraw", new { }));
+        }
         // GetLastGacha 的 sJsonParam 是**裸布尔**，JsonNode.Parse("true") 能过，所以走普通通道即可
         ctx.MapFunction(FnGetLastGacha, OnGetLastGacha);
         ctx.MapFunction(FnSetCardCustomUp, OnSetCardCustomUp);
@@ -278,6 +284,8 @@ public sealed partial class GachaFeature : IGameFeature, IGamePulseFeature
         }
 
         var payment = paymentBefore.After(player);
+        BirthdayProgress.Supply(_ctx.Missions, player, payment, spend.ChangedMoney,
+            ten && spend.ChangedItems.Count > 0, 1500, spend.ChangedTasks);
 
         // ---- 抽卡 ----
         var seed = _table.GetSeed(pool.CardStarSeedId);

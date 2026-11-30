@@ -322,6 +322,8 @@ public sealed class Item
     /// </summary>
     public List<ItemSkill> Skills { get; set; } = new();
 
+    public RuneRecastPreview? PendingRuneRecast { get; set; }
+
     /// <summary>
     /// 四个符文槽（<c>ItemInfo.weaponinlay</c>，字段 15）—— 仅 genre 2 武器有意义。
     ///
@@ -426,7 +428,7 @@ public sealed class WeaponInlay
 /// </summary>
 public sealed class ItemAttr
 {
-    /// <summary>下标 0..2 时是属性类型（1 攻击/2 暴击/3 攻速/4 破防）；下标 3..5 时是新词条槽位号。</summary>
+    /// <summary>两组均为属性类型（1 攻击/2 暴击/3 攻速/4 破防）：下标 0..2 是当前基础属性，3..5 是候选基础属性。词条由 MiniSkill 7/8/9 传递。</summary>
     public uint AType { get; set; }
 
     public int AValue { get; set; }
@@ -466,3 +468,5 @@ public sealed class FormationCardSlot
     /// <summary>符文实例 guid 列表（<c>FightCard.runeitem</c>，未镶嵌为 0）。</summary>
     public List<uint> RuneItems { get; } = new();
 }
+
+public sealed record RuneRecastPreview(string Token, int[] SkillIds);

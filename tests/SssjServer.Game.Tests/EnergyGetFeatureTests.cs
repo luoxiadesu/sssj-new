@@ -24,6 +24,7 @@ namespace SssjServer.Game.Tests;
 /// </summary>
 public class EnergyGetFeatureTests
 {
+    private static readonly DateTimeOffset Pinned = new(2026,10,30,12,0,0,TimeSpan.FromHours(8));
     // ================= 配置表 =================
 
     /// <summary>
@@ -170,6 +171,7 @@ public class EnergyGetFeatureTests
     public async Task 装配_上行已注册()
     {
         using var h = await FeatureHarness.CreateAsync("energy-install");
+        h.Module.FindFeature<EnergyGetFeature>()!.Clock=()=>Pinned;
 
         Assert.True(h.LuaCalls.HasFunction(EnergyGetFeature.UpFunction));
     }
@@ -179,9 +181,10 @@ public class EnergyGetFeatureTests
     public async Task 其它活动id_不回包()
     {
         using var h = await FeatureHarness.CreateAsync("energy-other");
+        h.Module.FindFeature<EnergyGetFeature>()!.Clock=()=>Pinned;
         int before = h.Outbound.Count;
 
-        await h.DispatchFunctionAsync(EnergyGetFeature.UpFunction, "{\"nActivityId\":20}");
+        await h.DispatchFunctionAsync(EnergyGetFeature.UpFunction, "{\"nActivityId\":999999}");
 
         Assert.Equal(before, h.Outbound.Count);
     }
@@ -194,6 +197,7 @@ public class EnergyGetFeatureTests
     public async Task 上行是数组_不抛异常()
     {
         using var h = await FeatureHarness.CreateAsync("energy-array");
+        h.Module.FindFeature<EnergyGetFeature>()!.Clock=()=>Pinned;
         int before = h.Outbound.Count;
 
         // 不抛异常就算过（DispatchFunctionAsync 会把 handler 的异常冒泡出来）
@@ -207,17 +211,17 @@ public class EnergyGetFeatureTests
     public async Task 不在时段内_静默不回()
     {
         using var h = await FeatureHarness.CreateAsync("energy-outside");
+        h.Module.FindFeature<EnergyGetFeature>()!.Clock=()=>Pinned;
         var table = EnergyActivityTable.Load(TestPaths.SettingDir);
 
-        // 只在「当前真的不在任何时段内」时断言 —— 否则这条会随执行时刻漂移
-        if (table.SlotAt(DateTimeOffset.Now) is not null)
-            return;
+        h.Module.FindFeature<EnergyGetFeature>()!.Clock=()=>Pinned.AddHours(9);
 
         int before = h.Outbound.Count;
         await h.DispatchFunctionAsync(EnergyGetFeature.UpFunction,
                                       $"{{\"nActivityId\":{EnergyGetFeature.PowerActivityId}}}");
 
-        Assert.Equal(before, h.Outbound.Count);
+        Assert.Equal(before+1,h.Outbound.Count);
+        Assert.Equal(1,JsonNode.Parse(h.LastOutbound.Json)!["nError"]!.GetValue<int>());
         Assert.Equal(0, h.Player.GetTask(EnergyGetFeature.TaskGroup, EnergyGetFeature.TaskSlotBase + 1));
         Assert.Equal(0, h.Player.GetTask(EnergyGetFeature.TaskGroup, EnergyGetFeature.TaskSlotBase + 2));
     }
@@ -230,8 +234,9 @@ public class EnergyGetFeatureTests
     public async Task 在时段内_发电力并置任务值()
     {
         using var h = await FeatureHarness.CreateAsync("energy-inside");
+        h.Module.FindFeature<EnergyGetFeature>()!.Clock=()=>Pinned;
         var table = EnergyActivityTable.Load(TestPaths.SettingDir);
-        var slot = table.SlotAt(DateTimeOffset.Now);
+        var slot = table.SlotAt(Pinned);
         if (slot is null)
             return;   // 不在时段内，交给上一条测试
 
@@ -262,8 +267,9 @@ public class EnergyGetFeatureTests
     public async Task 同一时段重复领_被拒()
     {
         using var h = await FeatureHarness.CreateAsync("energy-twice");
+        h.Module.FindFeature<EnergyGetFeature>()!.Clock=()=>Pinned;
         var table = EnergyActivityTable.Load(TestPaths.SettingDir);
-        if (table.SlotAt(DateTimeOffset.Now) is null)
+        if (table.SlotAt(Pinned) is null)
             return;
 
         string param = $"{{\"nActivityId\":{EnergyGetFeature.PowerActivityId}}}";
@@ -274,7 +280,8 @@ public class EnergyGetFeatureTests
         await h.DispatchFunctionAsync(EnergyGetFeature.UpFunction, param);
 
         Assert.Equal(vigourAfterFirst, h.Player.Vigour);
-        Assert.Equal(outboundAfterFirst, h.Outbound.Count);
+        Assert.Equal(outboundAfterFirst+1,h.Outbound.Count);
+        Assert.Equal(1,JsonNode.Parse(h.LastOutbound.Json)!["nError"]!.GetValue<int>());
     }
 
     /// <summary>
@@ -285,8 +292,9 @@ public class EnergyGetFeatureTests
     public async Task 体力已满_照发但bFullAdd为false()
     {
         using var h = await FeatureHarness.CreateAsync("energy-full");
+        h.Module.FindFeature<EnergyGetFeature>()!.Clock=()=>Pinned;
         var table = EnergyActivityTable.Load(TestPaths.SettingDir);
-        var slot = table.SlotAt(DateTimeOffset.Now);
+        var slot = table.SlotAt(Pinned);
         if (slot is null)
             return;
 

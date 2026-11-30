@@ -33,6 +33,8 @@ public sealed class CoopLobbyFeature : IGameFeature, IGamePulseFeature
     private GameFeatureContext _ctx = null!;
     private CoopLevelTable _levels = null!;
     internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
+    private bool CanEnter(Player player, uint map) => _levels.CanEnter(player, map, Clock(),
+        alwaysOpen: _ctx.Options.ServerName == PhoneGrindSettings.PhoneServerName);
     public string Name => "协同出击原生房间与真实玩家匹配";
 
     public void Install(GameFeatureContext ctx)
@@ -90,7 +92,7 @@ public sealed class CoopLobbyFeature : IGameFeature, IGamePulseFeature
     }
     private Member? MakeMember(ClientSession session, Player player, uint formation, uint map)
     {
-        if (formation > int.MaxValue || !_levels.CanEnter(player, map, Clock())) return null;
+        if (formation > int.MaxValue || !CanEnter(player, map)) return null;
         lock (player)
             if (CoopLobbyRoster.Build(_ctx, player, formation) is null) return null;
         return new(player, session, formation, Clock());
@@ -194,7 +196,7 @@ public sealed class CoopLobbyFeature : IGameFeature, IGamePulseFeature
     }
     private bool Matches(Waiting waiting, Room room) => room.Public && room.Members.Count < 3
         && (waiting.Map == room.Map || waiting.AnyDifficulty && waiting.Map >> 16 == room.Map >> 16)
-        && _levels.CanEnter(waiting.Member.Player, room.Map, Clock());
+        && CanEnter(waiting.Member.Player, room.Map);
     private void Fill(Room room)
     {
         bool changed = false;
@@ -223,7 +225,7 @@ public sealed class CoopLobbyFeature : IGameFeature, IGamePulseFeature
             {
                 if (peer.Member.Player.Roleid == player.Roleid) continue;
                 bool Accepts(Waiting w, uint map) => (w.Map == map || w.AnyDifficulty && w.Map >> 16 == map >> 16)
-                    && _levels.CanEnter(w.Member.Player, map, Clock());
+                    && CanEnter(w.Member.Player, map);
                 uint chosen = new[] { req.MapId, peer.Map }.FirstOrDefault(map => Accepts(waiting, map) && Accepts(peer, map));
                 if (chosen == 0) continue;
                 var fresh = MakeMember(peer.Member.Session, peer.Member.Player, peer.Member.Formation, chosen);
@@ -247,7 +249,7 @@ public sealed class CoopLobbyFeature : IGameFeature, IGamePulseFeature
         var room = valid ? _joined[player.Roleid] : null;
         var member = room?.Members.FirstOrDefault(m => m.Player.Roleid == player.Roleid && ReferenceEquals(m.Session, session));
         valid = member is not null && (req.MapId == 0 || req.MapId == room!.Map)
-            && _levels.CanEnter(player, room!.Map, Clock());
+            && CanEnter(player, room!.Map);
         if (!valid) { session.Send(1636, packet.Serial, new ApplyTeamReadyRsp { RoleId = player.Roleid, Ret = false }); return; }
         var roster = Roster(member!);
         foreach (var other in room!.Members.Where(m => m != member)) _ = Roster(other);

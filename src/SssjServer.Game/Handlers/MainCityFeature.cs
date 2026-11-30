@@ -113,12 +113,15 @@ public sealed class MainCityFeature : IGameFeature
 
     /// <summary>回包通道（<c>ctx.LuaCalls.CallClient</c> → pf 1024 NtfS2CCall），在 Install 时注入。</summary>
     private LuaCallRouter _luaCalls = null!;
+    internal CafeRandomEvents Events { get; private set; } = null!;
 
     public string Name => "MainCity 主城面板第一批（名片装扮/随机事件/角色试玩/誓约）";
 
     public void Install(GameFeatureContext ctx)
     {
         _luaCalls = ctx.LuaCalls;
+        Events = new CafeRandomEvents(ctx);
+        ctx.CafeEvents = Events;
         ctx.MapLuaCall(GetVisitingCardDataCmd, OnGetVisitingCardData);
         ctx.MapLuaCall(RequesRandomEventCmd, OnRequesRandomEvent);
         ctx.MapLuaCall(GirlTestOpenQiCmd, OnGirlTestOpenQi);
@@ -225,41 +228,10 @@ public sealed class MainCityFeature : IGameFeature
 
     // ================================================================ 170 RequesRandomEvent
 
-    /// <summary>
-    /// cmd 170 请求随机事件（咖啡馆里冒泡的那种小事件）。
-    ///
-    /// 服务端分支（LuaCall.lua:2618-2621）：<c>ServerRandomEvent:GetRandomEvent(tbParam)</c> → <c>CallClient</c>。
-    /// 上行两种（都是同一个 handler）：
-    /// <code>
-    /// {type='ShangXian'}  上线时一次   RandomEvent.lua:50（RandomEvent:Init，由 UI_Main.lua:742 RandomEvent:Star 触发）
-    /// {type='ZhengDian'}  整点轮询     RandomEvent.lua:66
-    /// </code>
-    ///
-    /// 客户端分支：<c>RandomEvent:OnReRandomEvent(tbParam)</c>（RandomEvent.lua:71-80）：
-    /// <code>
-    /// 72  self.RandomEvent_Info = tbParam.random_event_ID   ← tbParam 被直接索引，必须是表
-    /// 73  if self.RandomEvent_Info == nil then 「该次未戳中随机事件」（什么都不做）
-    /// 76  else 读 .ID → self.RandomEvent_ID_Now → DoRandomEvent()
-    /// </code>
-    /// 本服不产生随机事件，因此回**空表**：<c>random_event_ID</c> 为 nil，客户端走 73 行的
-    /// “本次没戳中”分支，后续 <c>ShowControl</c>(RandomEvent.lua:120) 与
-    /// <c>DoRandomEvent</c>(84) 都有 nil/0 前置判断，安全。
-    /// 只有事件真的存在时才需要 <c>{random_event_ID={ID,Type,Detail,Plot,GDPLN}}</c>
-    /// （字段见 RandomEvent.lua:77/123/125/135/158/188/233/290/344），这些值需要配置表取证，本批不填。
-    /// </summary>
+    // Local persistent events; completion uses the same player state from MiscCommandsFeature.
     internal Task OnRequesRandomEvent(ClientSession session, int cmd, JsonNode? param)
-    {
-        string type = ReadString(param, "type", "");
-        Log.Info($"[session {session.Id}] RequesRandomEvent(170) type={(type.Length == 0 ? "(空)" : type)}"
-                 + " → 回空表（本次未触发随机事件）");
-        _luaCalls.CallClient(session, cmd, BuildRandomEventPayload());
-        return Task.CompletedTask;
-    }
+        => Events.Query(session,cmd,param);
 
-    /// <summary>
-    /// 随机事件回包：空对象。<c>tbParam.random_event_ID == nil</c> 即
-    /// RandomEvent.lua:73 的“本次未戳中随机事件”，是唯一“空但合法”的答案。
-    /// </summary>
     internal static JsonObject BuildRandomEventPayload() => new();
 
     // ================================================================ 202 GirlTest_OpenQi

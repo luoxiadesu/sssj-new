@@ -49,7 +49,7 @@ namespace SssjServer.Game.Handlers;
 /// ⇒ 两条都是**发放成功**的提示，只是后者提示玩家溢出了。所以体力满时**照发**、
 /// 只把 <c>bFullAdd</c> 置 false，不要拒绝。
 /// </summary>
-public sealed class EnergyGetFeature : IGameFeature
+public sealed class EnergyGetFeature : IGameFeature, IGamePulseFeature
 {
     /// <summary>上行 sFunction（<c>UI_EnergyGet.lua:130</c>）。</summary>
     public const string UpFunction = "NormalActivityGetAward";
@@ -78,6 +78,7 @@ public sealed class EnergyGetFeature : IGameFeature
     /// <summary><see cref="Player.Extra"/> 里本功能的键（记「上次重置的日历日」）。</summary>
     public const string ExtraKey = "energyget";
 
+    internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
     private GameFeatureContext _ctx = null!;
     private EnergyActivityTable _table = EnergyActivityTable.Empty;
 
@@ -91,16 +92,25 @@ public sealed class EnergyGetFeature : IGameFeature
         ctx.MapFunction(UpFunction, OnGetAward);
 
         // 登录时做一次跨日重置并推 pf 1026，否则客户端会拿着昨天的「已领」渲染出灰箱子。
-        ctx.OnPlayerLogin((session, player) =>
+        ctx.OnPlayerLogin(ResetAndPublish);
+    }
+    public void OnPlayerPulse(ClientSession session,Player player)
+    {
+        lock(player)
         {
-            var changed = ResetIfNeeded(player);
-            if (changed.Count == 0)
-                return;
-            _ctx.Store.Save(player);
-            GameNotify.PushTaskValues(session, changed);
-            Log.Info($"[session {session.Id}] 领电力状态跨日重置：" +
-                     string.Join(" ", changed.Select(c => $"{Player.TaskIdOf(c.Key)}={c.Value}")));
-        });
+            var date=ActivityHubFeature.BusinessTime(Clock());
+            if(RecordedDayKey(ReadRecord(player),date)<DayKey(date))ResetAndPublish(session,player);
+        }
+    }
+
+    private void ResetAndPublish(ClientSession session,Player player)
+    {
+        lock(player)
+        {
+            using var tx=new ActivityMutation(player);
+            try{var changed=ResetIfNeeded(player);_ctx.Store.SaveRequired(player);tx.Commit();if(changed.Count>0){GameNotify.PushTaskValues(session,changed);_ctx.LuaCalls.CallClientFunction(session,DownFunction,new JsonObject {["syncOnly"]=true});}}
+            catch(Exception e){Log.Warn($"Energy calendar rolled back: {e.Message}");}
+        }
     }
 
     // =================================================================
@@ -136,25 +146,37 @@ public sealed class EnergyGetFeature : IGameFeature
     /// 领电力：判时段 → 判今天领过没 → 发电力（可超上限）→ 置任务值 → 推 pf 1026 + 货币 + 回包。
     /// ★ 失败一律**静默不回**（本族无 nError 通道，见类注释）。
     /// </summary>
-    private Task DoGetEnergy(ClientSession session, Player player)
+    private Task EnergyFailure(ClientSession session,string message)
+    { _ctx.LuaCalls.CallClientFunction(session,DownFunction,new JsonObject {["nType"]=4,["nError"]=1,["sError"]=message});return Task.CompletedTask; }
+    private Task DoGetEnergy(ClientSession session,Player player)
+    {
+        lock(player)
+        {
+            using var tx=new ActivityMutation(player);
+            try{var result=EnergyClaimCore(session,player);tx.Commit();return result;}
+            catch(Exception e){Log.Warn($"Energy claim rolled back: {e.Message}");return EnergyFailure(session,"电力领取未保存，请重试");}
+        }
+    }
+    private Task EnergyClaimCore(ClientSession session, Player player)
     {
         // 先跨日重置，避免「昨天领过」挡住今天。
-        var resetChanged = ReadyForToday(session, player);
+        var capturedNow=Clock();
+        var resetChanged = ResetIfNeeded(player,capturedNow);
 
         // ★ 用本地时间判时段（不是 UTC）：客户端读的是 Game.Utils.DateTime('HHmm')
         //   → Game.ServerStatus.LocalTime（RVA 0x17C1858）= 服务端时间戳 + 本地时区偏移，
         //   即玩家看到的是本地时分。用 UTC 判会与客户端错开整个时区差
         //   （实测设备 CST/UTC+8、宿主 JST/UTC+9 ⇒ 客户端显示「可领」而服务端拒绝）。
-        var now = DateTimeOffset.Now;
+        var now = capturedNow.ToOffset(TimeSpan.FromHours(8));
         var slot = _table.SlotAt(now);
         if (slot is null)
         {
             // 不在任何领取时段内。客户端本来会把按钮置灰（UI_EnergyGet.lua:118..127 有倒计时），
             // 走到这里说明是 GM 直发或客户端时区与服务端不一致 —— 静默忽略。
-            Log.Warn($"[session {session.Id}] 领电力：当前 {now.UtcDateTime:HH:mm} 不在任何时段内" +
+            Log.Warn($"[session {session.Id}] 领电力：当前 {now:HH:mm} 不在任何时段内" +
                      $"（配置 {_table.Describe()}），静默忽略");
             Flush(session, player, resetChanged);
-            return Task.CompletedTask;
+            return EnergyFailure(session,"当前不在电力领取时段");
         }
 
         int taskId = TaskSlotBase + slot.Id;
@@ -163,20 +185,20 @@ public sealed class EnergyGetFeature : IGameFeature
             Log.Warn($"[session {session.Id}] 领电力：时段 {slot.Id} 今天已领过" +
                      $"（task {TaskGroup}/{taskId}=1），静默忽略");
             Flush(session, player, resetChanged);
-            return Task.CompletedTask;
+            return EnergyFailure(session,"当前时段电力已经领取");
         }
 
         // ---- 发电力 ----
         // ★ 体力满了也照发（bFullAdd = false 只是提示文案不同，见类注释）。
         int before = player.Vigour;
         int max = _ctx.PlayerExp.MaxVigour(player.Level);
-        bool wouldOverflow = before + slot.Energy > max;
+        bool wouldOverflow = (long)before + slot.Energy > max;
 
-        player.AddMoney(MoneyType.Vigour, slot.Energy);
+        player.SetMoney(MoneyType.Vigour, checked(before + slot.Energy));
         player.SetTask(TaskGroup, taskId, TaskClaimed);
         resetChanged.Add(new(Player.ComposeTaskId(TaskGroup, taskId), TaskClaimed));
 
-        _ctx.Store.Save(player);
+        _ctx.Store.SaveRequired(player);
 
         // 顺序：先任务值（客户端 Refresh 读它决定箱子灰不灰）→ 再货币 → 最后回包。
         GameNotify.PushTaskValues(session, resetChanged);
@@ -211,7 +233,7 @@ public sealed class EnergyGetFeature : IGameFeature
     {
         if (changed.Count == 0)
             return;
-        _ctx.Store.Save(player);
+        _ctx.Store.SaveRequired(player);
         GameNotify.PushTaskValues(session, changed);
     }
 
@@ -248,29 +270,45 @@ public sealed class EnergyGetFeature : IGameFeature
     /// 按 <see cref="EnergyDay"/> 的日历日重置全部时段标记，返回**有变化**的任务值。
     /// </summary>
     internal List<KeyValuePair<uint, int>> ResetIfNeeded(Player player)
+        => ResetIfNeeded(player,Clock());
+
+    private List<KeyValuePair<uint, int>> ResetIfNeeded(Player player,DateTimeOffset capturedNow)
     {
-        var changed = new List<KeyValuePair<uint, int>>();
-        var (month, day) = EnergyDay(DateTimeOffset.Now);
-        var record = ReadRecord(player);
-        int lastMonth = ReadInt(record["month"], 0);
-        int lastDay = ReadInt(record["day"], 0);
-
-        if (lastDay == day && lastMonth == month)
-            return changed;
-
-        foreach (var slot in _table.Slots)
+        var changed=new List<KeyValuePair<uint,int>>();
+        var date=ActivityHubFeature.BusinessTime(capturedNow);
+        var record=ReadRecord(player);
+        // Withdraw the five-minute policy without touching earned energy.
+        record.Remove("nextClaimAt");
+        if(player.GetTask(TaskGroup,10999)!=0)
         {
-            int taskId = TaskSlotBase + slot.Id;
-            if (player.GetTask(TaskGroup, taskId) == 0)
-                continue;
-            player.SetTask(TaskGroup, taskId, 0);
-            changed.Add(new(Player.ComposeTaskId(TaskGroup, taskId), 0));
+            player.SetTask(TaskGroup,10999,0);
+            changed.Add(new(Player.ComposeTaskId(TaskGroup,10999),0));
         }
+        int last=RecordedDayKey(record,date),today=DayKey(date);
+        if(last>=today)
+        {
+            if(last==today)record["year"]=date.Year;
+            WriteRecord(player,record);return changed;
+        }
+        foreach(var slot in _table.Slots)
+        {
+            int taskId=TaskSlotBase+slot.Id;
+            if(player.GetTask(TaskGroup,taskId)==0)continue;
+            player.SetTask(TaskGroup,taskId,0);
+            changed.Add(new(Player.ComposeTaskId(TaskGroup,taskId),0));
+        }
+        record["year"]=date.Year;record["month"]=date.Month;record["day"]=date.Day;
+        WriteRecord(player,record);return changed;
+    }
 
-        record["month"] = month;
-        record["day"] = day;
-        WriteRecord(player, record);
-        return changed;
+    private static int DayKey(DateTimeOffset date)=>date.Year*10000+date.Month*100+date.Day;
+    private static int RecordedDayKey(JsonObject record,DateTimeOffset currentDate)
+    {
+        int month=ReadInt(record["month"],0),day=ReadInt(record["day"],0),year=ReadInt(record["year"],0);
+        if(year==0)
+            year=currentDate.Year-(month*100+day>currentDate.Month*100+currentDate.Day?1:0);
+        try{var date=new DateTime(year,month,day);return date.Year*10000+date.Month*100+date.Day;}
+        catch(ArgumentOutOfRangeException){return 0;}
     }
 
     private static JsonObject ReadRecord(Player player)

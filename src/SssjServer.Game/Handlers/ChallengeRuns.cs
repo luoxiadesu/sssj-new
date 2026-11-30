@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using SssjServer.Core;
@@ -230,6 +230,9 @@ internal sealed class ChallengeRuns
                     }
                     catch(JsonException) { cards=Array.Empty<BattleMainCard>();steps=new(); }
                     changed.AddRange(ChapterCombatProgress.RecordTowerVictory(_ctx.Missions,_pledge,player,cards,steps));
+                    BirthdayProgress.Add(_ctx.Missions, player, 103, 1, changed);
+                    BirthdayProgress.Add(_ctx.Missions, player, 122, 1, changed);
+                    BirthdayProgress.Add(_ctx.Missions, player, 105, 1, changed, m => m.Counts is [_, 6]);
                 }
                 var data = new JsonArray();
                 foreach (var reward in rewards.ToAwardTuples())

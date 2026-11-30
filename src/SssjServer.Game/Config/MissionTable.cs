@@ -20,6 +20,16 @@ public sealed class MissionEntry
 {
     /// <summary>配置表主键 <c>missionId</c>。</summary>
     public int Id { get; init; }
+    internal MissionEntry CopyForTower7(int id) => new()
+    {
+        Id = id, Group = Group, PreId = PreId, Type = Type, SubType = SubType, AchieveType = AchieveType, Level = Level,
+        Counts = Counts, Assist = Assist,
+        Rewards = Rewards.Select(item => item.Length >= 5 && item[0] == 15 && item[1] == 71
+            ? new[] { item[0], 33, item[2], item[3], item[4] } : item).ToList(),
+        ChapterLimit = ChapterLimit, TargetChapter = TargetChapter, PreGuideId = PreGuideId, Title = Title, Desc = Desc,
+        Target = "EnterTower;7", LauncherIcon = LauncherIcon, LauncherName = LauncherName,
+        NotifyIndex = NotifyIndex, WeekClear = WeekClear, AddGirlLove = AddGirlLove,
+    };
 
     /// <summary>
     /// 任务值所在 group。日常任务 / 指引任务 / 社团任务都是 5
@@ -211,6 +221,7 @@ public sealed class MissionTable
 
     /// <summary>活动成就：missionId → 配置（AchievementOther.txt，group 18）。</summary>
     public IReadOnlyDictionary<int, MissionEntry> AchieveOther => _achieveOther;
+    internal IReadOnlyList<MissionEntry> BirthdayReplayMissions { get; set; } = [];
 
     /// <summary>指引任务：missionId → 配置（GuideMission.txt，group 5）。</summary>
     public IReadOnlyDictionary<int, MissionEntry> Guide => _guide;
@@ -238,7 +249,12 @@ public sealed class MissionTable
 
     public MissionEntry? GetDaily(int id) => _daily.TryGetValue(id, out var v) ? v : null;
     public MissionEntry? GetAchieve(int id) => _achieve.TryGetValue(id, out var v) ? v : null;
-    public MissionEntry? GetAchieveOther(int id) => _achieveOther.TryGetValue(id, out var v) ? v : null;
+    public MissionEntry? GetAchieveOther(int id)
+    {
+        if (_achieveOther.TryGetValue(id, out var entry)) return entry;
+        return id is >= 60860 and <= 60884 && _achieveOther.TryGetValue(id - 60000, out var original)
+            ? original.CopyForTower7(id) : null;
+    }
     public MissionEntry? GetGuide(int id) => _guide.TryGetValue(id, out var v) ? v : null;
     public MissionEntry? GetClub(int id) => _club.TryGetValue(id, out var v) ? v : null;
 

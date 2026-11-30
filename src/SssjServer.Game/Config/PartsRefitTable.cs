@@ -87,13 +87,14 @@ public sealed class PartsAffixRow
     public IReadOnlyList<IReadOnlyList<int>> LevelPoints { get; init; }
         = Array.Empty<IReadOnlyList<int>>();
 
-    /// <summary>按总点数算词缀等级（1..4）；不足最低档返回 0。</summary>
+    /// <summary>按原生闭区间和顺序计算等级（1..4）；不在任何有效档位内返回0。</summary>
     public int LevelOf(int totalPoint)
     {
-        for (int i = LevelPoints.Count - 1; i >= 0; i--)
+        // Native WeaponPartsAffix.GetSkillLevel checks closed ranges in slot order.
+        for (int i = 0; i < LevelPoints.Count; i++)
         {
             var seg = LevelPoints[i];
-            if (seg.Count >= 1 && totalPoint >= seg[0])
+            if (seg.Count == 2 && totalPoint >= seg[0] && totalPoint <= seg[1])
                 return i + 1;
         }
         return 0;
@@ -255,8 +256,7 @@ public sealed class PartsRefitTable
                 for (int i = 1; i <= 4; i++)
                 {
                     var seg = ParseCommaInts(af.Str(row, $"LevelPoint{i}"));
-                    if (seg.Count > 0)
-                        pts.Add(seg);
+                    pts.Add(seg);
                 }
                 table._affix[type] = new PartsAffixRow
                 {

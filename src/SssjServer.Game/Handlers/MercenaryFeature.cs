@@ -146,12 +146,6 @@ public sealed class MercenaryFeature : IGameFeature
     public const int TaskFateBase = 240;
 
     /// <summary>
-    /// 回溯节点数据的任务值偏移基址 = <b>200</b>（<c>MercenaryLogic.lua:35</c>
-    /// <c>Task_RecallData = 200</c>，注释「保存每关回溯数据 200-240」）。
-    /// </summary>
-    public const int TaskRecallDataBase = 200;
-
-    /// <summary>
     /// 跳关的解锁判据除数 = <b>100</b>。取证 <c>MercenaryLogic:CheckSkipLevel</c>
     /// （<c>MercenaryLogic.lua:775..788</c>）：<c>maxIdx = max(上周积分, 本周积分) // 100</c>，
     /// 关卡在本周清单里的序号 <c>idx &lt;= maxIdx</c> 才能跳。
@@ -160,6 +154,18 @@ public sealed class MercenaryFeature : IGameFeature
 
     /// <summary>330 开始一局。</summary>
     public const int CmdStartTower = 330;
+
+    private const string BattleTokenKey = "mercenaryBattleToken";
+    private const string RecallKey = "mercenaryRecallSnapshots";
+    private const int EnterWeek = 3;
+    private const int EnterLevel = 4;
+    private const int BaseScore = 7;
+    private const int BonusPercent = 8;
+    private const int RunScore = 9;
+    private const int CurrentScore = 62;  // Task_LevelMoeny is stored in hundredths.
+    private const int BloodBase = 110;
+    private const int ShieldBase = 120;
+    private const int TeamSlots = 10;
 
     private GameFeatureContext _ctx = null!;
     private MercenaryTable _table = MercenaryTable.Empty;
@@ -199,21 +205,23 @@ public sealed class MercenaryFeature : IGameFeature
 
         long now = Now();
         int week = _table.CurrentWeekId(now);
-        if (week <= 0)
+        if (week <= 0 || _table.LevelsInWeek(week).Count == 0)
         {
-            // 活动未开放：客户端那边 GetTower 本来就会先自查 GetCurTowerConfig() 并拦下，
-            // 走到这里说明两端对档期的判断不一致 —— 回 0 让界面别开，并留日志便于排查。
-            Log.Warn($"[session {session.Id}] LuaCall 320 佣兵进塔：服务端判活动未开放" +
-                     $"（now={now}、活动始于 {_table.BeginTime}）—— 与客户端判断不一致，请核对时区/配置");
+            Log.Warn($"[session {session.Id}] LuaCall 320 佣兵进塔：缺少可用路线（week={week}, now={now}）");
             _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nWeekId"] = 0 });
             return Task.CompletedTask;
         }
 
-        ResetIfNewWeek(player, week);
-        _ctx.Store.Save(player);
+        lock (player)
+        {
+            using var mutation = new ActivityMutation(player);
+            ResetIfNewWeek(player, week);
+            if (!Save(player, mutation))
+                return Reply(session, cmd, new JsonObject { ["nWeekId"] = 0 });
+        }
 
         // ★ 先把任务值推下去（塔界面读 Task_WeekMoney / Task_WeekCount），再回包开界面
-        PushState(session, player);
+        PushState(session, player, full: true);
         _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nWeekId"] = week });
 
         Log.Info($"[session {session.Id}] LuaCall 320 佣兵进塔：当前第 {week} 周" +
@@ -235,51 +243,37 @@ public sealed class MercenaryFeature : IGameFeature
     /// </summary>
     private Task OnStartTower(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        long now = Now();
-        int week = _table.CurrentWeekId(now);
-        if (week <= 0)
+        if (session.Tag is not Player player) return Task.CompletedTask;
+        int week = _table.CurrentWeekId(Now());
+        lock (player)
         {
-            Fail(session, cmd, "活动未开放");
-            return Task.CompletedTask;
-        }
-
-        ResetIfNewWeek(player, week);
-
-        int step = Get(player, MercenaryTable.TaskStep);
-        int left = Get(player, MercenaryTable.TaskWeekCount);
-
-        if (step == MercenaryTable.StepStart)
-        {
-            // 全新一局：要有剩余次数
-            if (left <= 0)
+            using var mutation = new ActivityMutation(player);
+            if (_table.LevelsInWeek(week).Count == 0)
+                return Reply(session, cmd, new JsonObject { ["bStart"] = false });
+            ResetIfNewWeek(player, week);
+            int step = Get(player, MercenaryTable.TaskStep);
+            if (step is MercenaryTable.StepStart or MercenaryTable.StepSettlement)
             {
-                _ctx.Store.Save(player);
-                Fail(session, cmd, $"剩余次数为 0（每周 {_table.WeekCount} 次）");
-                return Task.CompletedTask;
+                int left = Get(player, MercenaryTable.TaskWeekCount);
+                if (left <= 0)
+                    return Reply(session, cmd, new JsonObject { ["bStart"] = false });
+                ClearBattle(player);
+                player.Extra.Remove(RecallKey);
+                for (int slot = MercenaryTable.TaskSettlementClear; slot <= MercenaryTable.TaskMax; slot++)
+                    Set(player, slot, 0);
+                for (int slot = 1; slot <= LevelPassSlots; slot++)
+                    Set(player, TaskFateBase + slot, 0);
+                Set(player, BaseScore, 0);
+                Set(player, BonusPercent, 0);
+                Set(player, RunScore, 0);
+                Set(player, MercenaryTable.TaskWeekCount, left - 1);
+                Set(player, MercenaryTable.TaskStep, MercenaryTable.StepSelectBuff);
             }
-            Set(player, MercenaryTable.TaskWeekCount, left - 1);
-            Set(player, MercenaryTable.TaskStep, MercenaryTable.StepSelectBuff);
-            Set(player, MercenaryTable.TaskCurWeekId, week);
+            if (!Save(player, mutation))
+                return Reply(session, cmd, new JsonObject { ["bStart"] = false });
+            PushState(session, player, full: true);
+            return Reply(session, cmd, new JsonObject { ["bStart"] = true, ["nWeekId"] = week });
         }
-
-        _ctx.Store.Save(player);
-
-        int newStep = Get(player, MercenaryTable.TaskStep);
-        PushState(session, player);
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject
-        {
-            ["bStart"] = true,
-            ["nWeekId"] = week,
-        });
-
-        Log.Info($"[session {session.Id}] LuaCall 330 佣兵开始：第 {week} 周、" +
-                 $"step {step} → {newStep}（{StepName(newStep)}）、" +
-                 $"剩余次数 {Get(player, MercenaryTable.TaskWeekCount)}/{_table.WeekCount}" +
-                 $"{(step == MercenaryTable.StepStart ? "（新开一局，扣 1 次）" : "（续上未打完的一局，不扣次数）")}");
-        return Task.CompletedTask;
     }
 
     // ================= 329 领本周代币 =================
@@ -298,38 +292,19 @@ public sealed class MercenaryFeature : IGameFeature
     /// </summary>
     private Task OnGetWeekReward(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        int canGet = Get(player, MercenaryTable.TaskCanGetMoney);
-        if (canGet <= 0)
+        if (session.Tag is not Player player) return Task.CompletedTask;
+        lock (player)
         {
-            // ★ 有意不回包（见方法注释）—— 原服 `if ret then CallClient` 同款
-            Log.Info($"[session {session.Id}] LuaCall 329 佣兵领周奖励：可领代币为 0，按原服不回包");
-            return Task.CompletedTask;
+            int pending = Get(player, MercenaryTable.TaskCanGetMoney);
+            if (pending <= 0 || _table.WeekRewards.Count == 0) return Task.CompletedTask;
+            using var mutation = new ActivityMutation(player);
+            var granted = GrantScore(player, pending);
+            Set(player, MercenaryTable.TaskCanGetMoney, 0);
+            if (!Save(player, mutation)) return Task.CompletedTask;
+            PushState(session, player);
+            GameNotify.PushRewards(session, player, granted);
+            return Reply(session, cmd, new JsonObject { ["tbReward"] = AwardRows(granted) });
         }
-
-        // 周奖励模板是「每 1 点代币给什么」（实测 [15-44-1-1-1] = 佣兵代币 ×1）⇒ 按可领数量放大
-        var awards = new List<int[]>();
-        foreach (var r in _table.WeekRewards)
-            awards.Add(new[] { r[0], r[1], r[2], r[3], r[4] * canGet });
-
-        var granted = _ctx.Rewards.Grant(player, awards, RewardSource.Extra);
-        Set(player, MercenaryTable.TaskCanGetMoney, 0);
-        _ctx.Store.Save(player);
-
-        var tbReward = new JsonArray();
-        foreach (var a in awards)
-            tbReward.Add(new JsonArray(a[0], a[1], a[2], a[3], a[4]));
-
-        // ★ 先推数据（界面 Refresh 会重读任务值与货币），再回包
-        PushState(session, player);
-        GameNotify.PushRewards(session, player, granted);
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["tbReward"] = tbReward });
-
-        Log.Info($"[session {session.Id}] LuaCall 329 佣兵领周奖励：可领 {canGet} → " +
-                 $"发奖 {granted.Describe()}，已清零");
-        return Task.CompletedTask;
     }
 
     // ================= 每周重置 =================
@@ -348,9 +323,13 @@ public sealed class MercenaryFeature : IGameFeature
         if (recorded == week)
             return;
 
+        ClearBattle(player);
+        player.Extra.Remove(RecallKey);
         int lastWeekMoney = Get(player, MercenaryTable.TaskWeekMoney);
         for (int off = MercenaryTable.TaskWeekClear; off <= MercenaryTable.TaskMax; off++)
             Set(player, off, 0);
+        for (int slot = 1; slot <= LevelPassSlots; slot++)
+            Set(player, TaskFateBase + slot, 0);
 
         Set(player, MercenaryTable.TaskCacheLastWeekMoney, lastWeekMoney);
         Set(player, MercenaryTable.TaskWeekCount, _table.WeekCount);
@@ -422,47 +401,23 @@ public sealed class MercenaryFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        // ★ 只在「等待选 buff」这一步接受（step 机由 330 驱动）
-        int step = Get(player, MercenaryTable.TaskStep);
-        if (step != MercenaryTable.StepSelectBuff && step != MercenaryTable.StepSettlement)
+        lock (player)
         {
-            Log.Warn($"[session {session.Id}] Mercenary_SelectBuff(321) 当前 step={step}"
-                   + $"（{StepName(step)}），不是等待选 buff，拒绝");
-            _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nError"] = ErrGeneric });
-            return Task.CompletedTask;
+            if (Get(player, MercenaryTable.TaskStep) != MercenaryTable.StepSelectBuff)
+                return Error(session, cmd);
+
+            using var mutation = new ActivityMutation(player);
+            var changes = new List<KeyValuePair<uint, int>>();
+            for (int i = 0; i < BuffSlots; i++)
+            {
+                WriteSlot(player, changes, TaskBuffIdsBase + i + 1, i < buffs.Count ? buffs[i] << 1 : 0);
+                WriteSlot(player, changes, TaskDebuffIdsBase + i + 1, i < debuffs.Count ? (debuffs[i] << 1) | 1 : 0);
+            }
+            WriteSlot(player, changes, MercenaryTable.TaskStep, MercenaryTable.StepFormation);
+            if (!Save(player, mutation)) return Error(session, cmd);
+            GameNotify.PushTaskValues(session, changes);
+            return Reply(session, cmd, new JsonObject());
         }
-
-        var changed = new List<KeyValuePair<uint, int>>();
-
-        // 先清空 20 个槽（本轮重新选）
-        for (int i = 1; i <= BuffSlots; i++)
-        {
-            WriteSlot(player, changed, TaskBuffIdsBase + i, 0);
-            WriteSlot(player, changed, TaskDebuffIdsBase + i, 0);
-        }
-
-        // buff：flag = 0（可用）⇒ 值 = id << 1
-        for (int i = 0; i < buffs.Count && i < BuffSlots; i++)
-            WriteSlot(player, changed, TaskBuffIdsBase + i + 1, buffs[i] << 1);
-
-        // debuff：flag = 1（已激活）⇒ 值 = (id << 1) | 1
-        for (int i = 0; i < debuffs.Count && i < BuffSlots; i++)
-            WriteSlot(player, changed, TaskDebuffIdsBase + i + 1, (debuffs[i] << 1) | 1);
-
-        Set(player, MercenaryTable.TaskStep, MercenaryTable.StepFormation);
-        changed.Add(new KeyValuePair<uint, int>(
-            Player.ComposeTaskId(MercenaryTable.Group, MercenaryTable.TaskStep),
-            MercenaryTable.StepFormation));
-
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] Mercenary_SelectBuff(321) buff=[{string.Join(',', buffs)}]"
-               + $" debuff=[{string.Join(',', debuffs)}] → step {MercenaryTable.StepFormation}(等待编队)");
-
-        // ★ 先推任务值，再回包
-        GameNotify.PushTaskValues(session, changed);
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject());
-        return Task.CompletedTask;
     }
 
     /// <summary>
@@ -478,34 +433,33 @@ public sealed class MercenaryFeature : IGameFeature
     /// ★ 错误约定同 321（<c>nError &gt; 0</c> 数值比较）。
     /// ★★ 注意 <c>:1073..1082</c> 的结构：**只有 `ActivityEnd` 那一种错误码会 return**，
     /// 其它错误码会**继续往下跳界面** ⇒ 用通用码拒绝时客户端仍会进关卡列表页。
-    /// 因此本实现对「step 不对」采取宽容策略：只记日志、仍然放行推进，
-    /// 避免玩家卡在一个「拒绝了却又跳过去」的不一致状态。
+    /// 因此无法推进时使用 ActivityEnd 让客户端停在当前界面。
     /// </summary>
     internal Task OnSelectFormation(ClientSession session, int cmd, JsonNode? param)
     {
         if (session.Tag is not Player player)
             return Task.CompletedTask;
 
-        int step = Get(player, MercenaryTable.TaskStep);
-        if (step != MercenaryTable.StepFormation)
+        lock (player)
         {
-            // ★ 宽容：见方法注释末段（客户端对非 ActivityEnd 的错误码不会 return）
-            Log.Warn($"[session {session.Id}] Mercenary_SelectFormation(322) 当前 step={step}"
-                   + $"（{StepName(step)}），不是等待编队 —— 仍按客户端行为推进");
+            int step = Get(player, MercenaryTable.TaskStep);
+            if (step == MercenaryTable.StepFighting)
+                return Reply(session, cmd, new JsonObject());
+            if (step != MercenaryTable.StepFormation)
+                return Reply(session, cmd, new JsonObject { ["nError"] = 14 }); // ActivityEnd
+
+            using var mutation = new ActivityMutation(player);
+            for (int i = 1; i <= TeamSlots; i++)
+            {
+                Set(player, BloodBase + i, 100);
+                Set(player, ShieldBase + i, 100);
+            }
+            Set(player, MercenaryTable.TaskStep, MercenaryTable.StepFighting);
+            if (!Save(player, mutation))
+                return Reply(session, cmd, new JsonObject { ["nError"] = 14 });
         }
 
-        Set(player, MercenaryTable.TaskStep, MercenaryTable.StepFighting);
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] Mercenary_SelectFormation(322) step {step}"
-               + $" → {MercenaryTable.StepFighting}(闯关)");
-
-        GameNotify.PushTaskValues(session, new[]
-        {
-            new KeyValuePair<uint, int>(
-                Player.ComposeTaskId(MercenaryTable.Group, MercenaryTable.TaskStep),
-                MercenaryTable.StepFighting),
-        });
+        PushState(session, player, full: true);
         _ctx.LuaCalls.CallClient(session, cmd, new JsonObject());
         return Task.CompletedTask;
     }
@@ -543,40 +497,31 @@ public sealed class MercenaryFeature : IGameFeature
     /// </summary>
     internal Task OnEnterTower(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        var body = param as JsonObject;
-        int weekId = ReadInt(body?["nWeekId"]);
-        int levelId = ReadInt(body?["nLevelId"]);
-
-        var level = _table.LevelOf(levelId);
-        if (level is null)
+        if (session.Tag is not Player player || param is not JsonObject request) return Task.CompletedTask;
+        int week = ReadInt(request["nWeekId"]);
+        int id = ReadInt(request["nLevelId"]);
+        lock (player)
         {
-            // ★ 回 nError 而不是静默：客户端下一句就取 .LevelType，nil 会抛
-            Log.Warn($"[session {session.Id}] Mercenary_EnterTower(323) levelId={levelId} "
-                   + $"不在 MercenaryLevel.txt 里（现网 {_table.LevelCount} 关），拒绝");
-            _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nError"] = ErrGeneric });
-            return Task.CompletedTask;
-        }
-
-        // 记住「当前在打哪一关」，供 324/325 使用
-        Set(player, MercenaryTable.TaskStep, MercenaryTable.StepFighting);
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] Mercenary_EnterTower(323) 周 {weekId} 关卡 {levelId}"
-               + $"（type={level.LevelType}{(level.IsStory ? " 剧情关" : "")} map={level.MapId}）");
-
-        // ★ tbData 必填；tbDrop/tbDropItems 故意不发（见方法注释）
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject
-        {
-            ["tbData"] = new JsonObject
+            int slot = PlayableSlot(player, week, id);
+            if (slot == 0 || _table.LevelOf(id)!.LevelType == 4) return Error(session, cmd);
+            string token;
+            if (MatchesBattle(player, week, id) && BattleToken(player) is string activeToken)
+                token = activeToken;
+            else
             {
-                ["nWeekId"] = weekId,
-                ["nLevelId"] = levelId,
-            },
-        });
-        return Task.CompletedTask;
+                using var mutation = new ActivityMutation(player);
+                token = Guid.NewGuid().ToString("N");
+                player.Extra[BattleTokenKey] = JsonValue.Create(token);
+                Set(player, EnterWeek, week);
+                Set(player, EnterLevel, id);
+                if (!Save(player, mutation)) return Error(session, cmd);
+            }
+            return Reply(session, cmd, new JsonObject
+            {
+                ["tbData"] = new JsonObject { ["nWeekId"] = week, ["nLevelId"] = id },
+                ["battleToken"] = token,
+            });
+        }
     }
 
     /// <summary>
@@ -598,90 +543,60 @@ public sealed class MercenaryFeature : IGameFeature
     /// 回对象会让剧情关那条 <c>#</c> 取到 0、奖励弹窗不出现）；
     /// <c>nMasterExp</c>/<c>nCardExp</c> 有 <c>or 0</c> 兜底、可省。
     ///
-    /// <para><b>★ 通关次数记两处任务值</b></para>
-    /// <c>Task_LevelPass</c>(130+idx，每轮清空) 与 <c>Task_WeekLevelPass</c>(20+idx，不清空)。
-    /// ★ 本实现用 <b>关卡 id</b> 当 idx（原厂用「关卡在本周清单里的序号」，
-    /// 而那个清单来自 <c>MercenaryTower.LevelIds</c>；用 id 会落在同一区间内、
-    /// 语义等价于「这一关打过几次」，且不依赖本周清单 —— 更稳）。
+    /// <para>Progress is indexed by the node's position in the current week's route.</para>
     /// </summary>
     internal Task OnPassTower(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        var body = param as JsonObject;
-        int levelId = ReadInt(body?["nLevelId"]);
-
-        var level = _table.LevelOf(levelId);
-        if (level is null)
+        if (session.Tag is not Player player || param is not JsonObject request) return Task.CompletedTask;
+        int week = ReadInt(request["nWeekId"]);
+        int id = ReadInt(request["nLevelId"]);
+        string? token = RequestToken(request);
+        lock (player)
         {
-            Log.Warn($"[session {session.Id}] Mercenary_PassTower(324) levelId={levelId} 查不到配置，拒绝");
-            _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nError"] = ErrGeneric });
-            return Task.CompletedTask;
-        }
-
-        // ---- 通关次数（两处，见方法注释）----
-        int slot = levelId % LevelPassSlots + 1;      // 夹进 1..40，避免偏移越界串到别的键
-        int passBefore = Get(player, TaskLevelPassBase + slot);
-        var changed = new List<KeyValuePair<uint, int>>();
-        WriteSlot(player, changed, TaskLevelPassBase + slot, passBefore + 1);
-        WriteSlot(player, changed, TaskWeekLevelPassBase + slot,
-                  Get(player, TaskWeekLevelPassBase + slot) + 1);
-
-        // ---- 发奖：首通 + 固定 + 随机 ----
-        var granted = new RewardGrantResult();
-        bool firstClear = passBefore == 0;
-        if (firstClear && level.FirstAward.Count > 0)
-            _ctx.Rewards.Grant(player, level.FirstAward, RewardSource.Extra, granted);
-        if (level.FixAward.Count > 0)
+            int slot = PlayableSlot(player, week, id);
+            if (slot == 0 || token is null || !MatchesBattle(player, week, id) || token != BattleToken(player))
+                return Error(session, cmd, token);
+            var level = _table.LevelOf(id)!;
+            using var mutation = new ActivityMutation(player);
+            var changes = new List<KeyValuePair<uint, int>>();
+            var granted = new RewardGrantResult();
+            CaptureRecall(player, slot);
+            RecordPass(player, slot, changes);
+            ApplyBattleResult(player, request, changes);
+            RefreshScore(player, week, changes);
+            if (Get(player, TaskWeekLevelPassBase + slot) == 1)
+                _ctx.Rewards.Grant(player, level.FirstAward, RewardSource.Extra, granted);
             _ctx.Rewards.Grant(player, level.FixAward, RewardSource.Extra, granted);
-        if (level.RandomAward.Count > 0)
             _ctx.Rewards.Grant(player, level.RandomAward, RewardSource.Extra, granted);
-
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] Mercenary_PassTower(324) 关卡 {levelId}"
-               + $"（{(level.IsStory ? "剧情关" : $"type={level.LevelType}")}）"
-               + $"{(firstClear ? " 首通" : "")}：通关次数 {passBefore} → {passBefore + 1}、"
-               + $"发奖 {granted.Rewards.Count} 项");
-
-        // ★ 先推数据（背包/货币/任务值），再回业务包
-        GameNotify.PushRewards(session, player, granted);
-        GameNotify.PushTaskValues(session, changed);
-
-        // ★★ tbData 必须是**数组**（客户端 `#tbParam.tbData`）
-        var awards = new JsonArray();
-        foreach (var r in granted.Rewards)
-        {
-            var one = new JsonArray();
-            foreach (int v in r.ToTuple())
-                one.Add(v);
-            awards.Add(one);
+            ClearBattle(player);
+            if (!Save(player, mutation)) return Error(session, cmd, token);
+            GameNotify.PushRewards(session, player, granted);
+            GameNotify.PushTaskValues(session, changes);
+            return Reply(session, cmd, new JsonObject { ["tbData"] = AwardRows(granted), ["battleToken"] = token });
         }
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["tbData"] = awards });
-        return Task.CompletedTask;
     }
 
     /// <summary>
     /// 325 关卡失败。
     ///
-    /// ★★★ **不回包**：客户端 <c>MercenaryLogic:OnFailTower()</c>
-    /// （<c>MercenaryLogic.lua:683..685</c>）**函数体是空的**，
-    /// 且失败后的界面切换由客户端自己 <c>map:GameEnd(false, …)</c> 完成（<c>:678</c>）
-    /// ⇒ 回包没人处理。本实现只记录状态。
+    /// 客户端用 <c>map:GameEnd(false, …)</c> 显示失败界面。
+    /// DoSettle 回包用于清除客户端为断线重发缓存的请求。
     /// </summary>
     internal Task OnFailTower(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        // 失败后仍停在「闯关」步，玩家可以重试或结算
-        Set(player, MercenaryTable.TaskStep, MercenaryTable.StepFighting);
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] Mercenary_FailTower(325) 关卡失败"
-               + $"（step 保持 {MercenaryTable.StepFighting} 闯关；★ 按原厂不回包）");
-        return Task.CompletedTask;
+        if (session.Tag is not Player player || param is not JsonObject request) return Task.CompletedTask;
+        lock (player)
+        {
+            string? token = RequestToken(request);
+            if (token is null) return Task.CompletedTask;
+            if (token == BattleToken(player))
+            {
+                using var mutation = new ActivityMutation(player);
+                ClearBattle(player);
+                if (!Save(player, mutation)) return Error(session, cmd, token);
+            }
+            return Reply(session, cmd, new JsonObject());
+        }
     }
 
     /// <summary>
@@ -704,37 +619,35 @@ public sealed class MercenaryFeature : IGameFeature
     /// </summary>
     internal Task OnSettlement(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        int step = Get(player, MercenaryTable.TaskStep);
-        if (step == MercenaryTable.StepStart)
+        if (session.Tag is not Player player) return Task.CompletedTask;
+        lock (player)
         {
-            Log.Warn($"[session {session.Id}] Mercenary_Settlement(326) 当前 step=0（未开局），拒绝");
-            _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nError"] = ErrGeneric });
-            return Task.CompletedTask;
+            int week = _table.CurrentWeekId(Now());
+            int step = Get(player, MercenaryTable.TaskStep);
+            if (week <= 0 || Get(player, MercenaryTable.TaskCurWeekId) != week || step == MercenaryTable.StepStart)
+                return Error(session, cmd);
+            int previousBest = Get(player, MercenaryTable.TaskWeekMoney);
+            if (step == MercenaryTable.StepSettlement)
+                return Reply(session, cmd, new JsonObject { ["previousBest"] = previousBest,
+                    ["rewardScore"] = 0, ["tbReward"] = new JsonArray() });
+
+            using var mutation = new ActivityMutation(player);
+            var changes = new List<KeyValuePair<uint, int>>();
+            int score = RefreshScore(player, week, changes);
+            int difference = Math.Max(0, score - previousBest);
+            var granted = GrantScore(player, difference);
+            WriteSlot(player, changes, RunScore, score);
+            WriteSlot(player, changes, MercenaryTable.TaskWeekMoney, Math.Max(previousBest, score));
+            WriteSlot(player, changes, MercenaryTable.TaskStep, MercenaryTable.StepSettlement);
+            for (int slot = 1; slot <= LevelPassSlots; slot++)
+                WriteSlot(player, changes, TaskLevelPassBase + slot, 0);
+            ClearBattle(player);
+            if (!Save(player, mutation)) return Error(session, cmd);
+            GameNotify.PushTaskValues(session, changes);
+            GameNotify.PushRewards(session, player, granted);
+            return Reply(session, cmd, new JsonObject { ["previousBest"] = previousBest,
+                ["rewardScore"] = difference, ["tbReward"] = AwardRows(granted) });
         }
-
-        Set(player, MercenaryTable.TaskStep, MercenaryTable.StepSettlement);
-
-        // 本轮的关卡通关次数清零（Task_LevelPass 注释写明「每轮清空」）
-        var changed = new List<KeyValuePair<uint, int>>
-        {
-            new(Player.ComposeTaskId(MercenaryTable.Group, MercenaryTable.TaskStep),
-                MercenaryTable.StepSettlement),
-        };
-        for (int i = 1; i <= LevelPassSlots; i++)
-            WriteSlot(player, changed, TaskLevelPassBase + i, 0);
-
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] Mercenary_Settlement(326) step {step} → "
-               + $"{MercenaryTable.StepSettlement}(结算)，本轮关卡通关次数已清零");
-
-        // ★★ 先推 step，再回包（客户端 OnSettlement 读任务值判断）
-        GameNotify.PushTaskValues(session, changed);
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject());
-        return Task.CompletedTask;
     }
 
     /// <summary>写一个 buff 槽并登记到增量推送列表。</summary>
@@ -775,147 +688,166 @@ public sealed class MercenaryFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        var changed = new List<KeyValuePair<uint, int>>();
-        int removed = 0;
-        foreach (int id in ids)
+        lock (player)
         {
-            // 在 91..110 里找「bit1..31 == 这个 id」的槽，清零
-            for (int i = 1; i <= BuffSlots; i++)
+            using var mutation = new ActivityMutation(player);
+            var changes = new List<KeyValuePair<uint, int>>();
+            foreach (int id in ids)
             {
-                int off = TaskDebuffIdsBase + i;
-                int v = Get(player, off);
-                if (v > 0 && (v >> 1) == id)
+                for (int i = 1; i <= BuffSlots; i++)
                 {
-                    WriteSlot(player, changed, off, 0);
-                    removed++;
+                    int offset = TaskDebuffIdsBase + i;
+                    if (Get(player, offset) >> 1 != id) continue;
+                    WriteSlot(player, changes, offset, 0);
                     break;
                 }
             }
+            if (changes.Count > 0)
+            {
+                if (Get(player, MercenaryTable.TaskStep) == MercenaryTable.StepFighting)
+                    RefreshScore(player, Get(player, MercenaryTable.TaskCurWeekId), changes);
+                if (!Save(player, mutation)) return Error(session, cmd);
+                GameNotify.PushTaskValues(session, changes);
+            }
+            return Reply(session, cmd, new JsonObject());
         }
-
-        _ctx.Store.Save(player);
-        Log.Info($"[session {session.Id}] Mercenary_DeleteDebuff(327) 请求删 "
-               + $"[{string.Join(',', ids)}]，实际清掉 {removed} 个槽");
-
-        GameNotify.PushTaskValues(session, changed);
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject());
-        return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// 328 选择 fate（关卡上的命运/事件选项）。
-    /// 上行 <c>{LevelId, FataId, Index, WeekId}</c>
-    /// （<c>UI_NewNormalTowerLevelInfo.lua:503..509</c> —— ★ 原厂拼写就是 <c>FataId</c>）。
-    ///
-    /// 客户端 <c>OnSelectFate</c>（<c>MercenaryLogic.lua:716..725</c>）成功分支只调
-    /// <c>OnSelectFateCallback</c>、**不读任何字段** ⇒ 服务端存下选择 + 回包即可。
-    /// ★ 存储位置原厂未取证，本服用 <see cref="TaskFateBase"/>（见那里的说明）。
-    /// </summary>
+    /// <summary>Resolve a configured fate choice and unlock the following node.</summary>
     internal Task OnSelectFate(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        var body = param as JsonObject;
-        int levelId = ReadInt(body?["LevelId"]);
-        int index = ReadInt(body?["Index"]);
-        // ★ 原厂拼写 FataId（不是 FateId）
-        int fateId = ReadInt(body?["FataId"]);
-
-        if (levelId <= 0 || index <= 0)
+        if (session.Tag is not Player player || param is not JsonObject request) return Task.CompletedTask;
+        int levelId = ReadInt(request["LevelId"]);
+        int week = ReadInt(request["WeekId"]);
+        int fate = ReadInt(request["FataId"]);
+        int choice = ReadInt(request["Index"]);
+        lock (player)
         {
-            Log.Warn($"[session {session.Id}] Mercenary_SelectFate(328) 参数非法"
-                   + $"（LevelId={levelId} Index={index}），拒绝");
-            _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nError"] = ErrGeneric });
-            return Task.CompletedTask;
+            int slot = PlayableSlot(player, week, levelId);
+            var level = _table.LevelOf(levelId);
+            var selected = _table.FateOption(fate, choice);
+            if (slot == 0 || level is not { LevelType: 4 } || level.FateId != fate || selected.Buff <= 0)
+                return Error(session, cmd);
+            if (Get(player, TaskLevelPassBase + slot) > 0)
+                return Reply(session, cmd, new JsonObject());
+
+            using var mutation = new ActivityMutation(player);
+            var changes = new List<KeyValuePair<uint, int>>();
+            CaptureRecall(player, slot);
+            int offset = selected.Debuff ? TaskDebuffIdsBase : TaskBuffIdsBase;
+            int state = (selected.Buff << 1) | (selected.Debuff ? 1 : 0);
+            int available = Enumerable.Range(1, BuffSlots).FirstOrDefault(index => Get(player, offset + index) == 0);
+            if (available > 0)
+                WriteSlot(player, changes, offset + available, state);
+            WriteSlot(player, changes, TaskFateBase + slot, choice);
+            RecordPass(player, slot, changes);
+            RefreshScore(player, week, changes);
+            if (!Save(player, mutation)) return Error(session, cmd);
+            GameNotify.PushTaskValues(session, changes);
+            return Reply(session, cmd, new JsonObject());
         }
-
-        int slot = levelId % LevelPassSlots + 1;
-        var changed = new List<KeyValuePair<uint, int>>();
-        WriteSlot(player, changed, TaskFateBase + slot, index);
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] Mercenary_SelectFate(328) 关卡 {levelId}"
-               + $"（fate {fateId}）选了第 {index} 项");
-
-        GameNotify.PushTaskValues(session, changed);
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject());
-        return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// 331 请求回溯节点数据。上行 <c>{nNodeId}</c>（<c>UI_NewNormalTowerLevelInfo.lua:360</c>）。
-    ///
-    /// <para><b>★★ 回包只要「非 nil」就够</b></para>
-    /// <code>
-    /// MercenaryLogic.lua:727..756  function MercenaryLogic:OnRecallLevelData(tbParam)
-    ///     if tbParam == nil then return Game.MessageBox.Simple(UIText("UI_Activities.Tips2")) end
-    ///     UI.OpenAsChild("UI_NewNormalTowerHistory", tbParam)
-    ///     -- tbParam.blood = {} …                      ← ★ 后面所有字段填充都被**注释掉了**
-    /// </code>
-    /// ⇒ 原厂自己把 blood/shield/score/buff/debuff 的填充注释了 ⇒ 回一个带 <c>nNodeId</c>
-    /// 的对象即可开界面。**回 nil 会弹「无效」提示**。
-    /// </summary>
     internal Task OnRecallLevelData(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        int nodeId = ReadInt((param as JsonObject)?["nNodeId"]);
-        int slot = nodeId % LevelPassSlots + 1;
-        int saved = Get(player, TaskRecallDataBase + slot);
-
-        Log.Info($"[session {session.Id}] Mercenary_RecallLevelData(331) 节点 {nodeId}"
-               + $"（存档值 {saved}）→ 回历史界面数据");
-
-        // ★ 必须非 nil；字段填充原厂已注释，给 nNodeId + 空容器最安全
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject
+        if (session.Tag is not Player player) return Task.CompletedTask;
+        int slot = ReadInt((param as JsonObject)?["nNodeId"]);
+        lock (player)
         {
-            ["nNodeId"] = nodeId,
-            ["score"] = Get(player, MercenaryTable.TaskWeekMoney),
-            ["blood"] = new JsonArray(),
-            ["shield"] = new JsonArray(),
-            ["buff"] = new JsonArray(),
-            ["debuff"] = new JsonArray(),
-        });
-        return Task.CompletedTask;
+            var snapshot = RecallSnapshot(player, slot);
+            if (snapshot is null)
+                return Reply(session, cmd, new JsonObject { ["nError"] = 3 });
+
+            return Reply(session, cmd, new JsonObject
+            {
+                ["nNodeId"] = slot,
+                ["tbOldData"] = new JsonObject
+                {
+                    ["blood"] = RecallValues(snapshot, BloodBase, TeamSlots),
+                    ["shield"] = RecallValues(snapshot, ShieldBase, TeamSlots),
+                    ["buff"] = RecallValues(snapshot, TaskBuffIdsBase, BuffSlots, omitEmpty: true),
+                    ["debuff"] = RecallValues(snapshot, TaskDebuffIdsBase, BuffSlots, omitEmpty: true),
+                },
+            });
+        }
     }
 
-    /// <summary>
-    /// 332 回溯到之前节点。上行 <c>{nNodeId}</c>（<c>UI_NewNormalTowerHistory.lua:194</c>）。
-    ///
-    /// ★★ 失败码有语义（<c>MercenaryLogic.lua:758..768</c>）：
-    /// <c>1</c> = 周次数不足、<c>2</c> = Tips1、其它 = Tips2 ⇒ 拒绝时用 <b>1</b> 最贴合
-    /// （「次数不足」是唯一可能的业务拒绝原因）。
-    /// 成功分支只调 <c>OnRecallCallback</c>、不读字段。
-    /// </summary>
     internal Task OnRecall(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        int nodeId = ReadInt((param as JsonObject)?["nNodeId"]);
-
-        // 回溯要消耗本周次数（与 330 开局同一个计数）
-        int left = Get(player, MercenaryTable.TaskWeekCount);
-        if (left <= 0)
+        if (session.Tag is not Player player) return Task.CompletedTask;
+        int slot = ReadInt((param as JsonObject)?["nNodeId"]);
+        lock (player)
         {
-            Log.Warn($"[session {session.Id}] Mercenary_Recall(332) 本周次数已用尽，拒绝（nError=1）");
-            _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nError"] = 1 });
-            return Task.CompletedTask;
+            int left = Get(player, MercenaryTable.TaskWeekCount);
+            if (left <= 1)
+                return Reply(session, cmd, new JsonObject { ["nError"] = 1 });
+
+            var snapshot = RecallSnapshot(player, slot);
+            if (snapshot is null)
+                return Reply(session, cmd, new JsonObject { ["nError"] = 3 });
+
+            using var mutation = new ActivityMutation(player);
+            var changes = new List<KeyValuePair<uint, int>>();
+            for (int offset = MercenaryTable.TaskSettlementClear; offset <= MercenaryTable.TaskMax; offset++)
+                WriteSlot(player, changes, offset, SnapshotValue(snapshot, offset));
+
+            var snapshots = (JsonObject)player.Extra[RecallKey]!;
+            for (int node = slot; node <= LevelPassSlots; node++)
+            {
+                snapshots.Remove(node.ToString());
+                Set(player, TaskFateBase + node, 0);
+            }
+            ClearBattle(player);
+            WriteSlot(player, changes, MercenaryTable.TaskWeekCount, left - 1);
+            RefreshScore(player, Get(player, MercenaryTable.TaskCurWeekId), changes);
+            if (!Save(player, mutation))
+                return Reply(session, cmd, new JsonObject { ["nError"] = 3 });
+            GameNotify.PushTaskValues(session, changes);
+            return Reply(session, cmd, new JsonObject());
         }
+    }
 
-        Set(player, MercenaryTable.TaskWeekCount, left - 1);
-        // 回到「闯关」步（客户端随后刷关卡界面）
-        Set(player, MercenaryTable.TaskStep, MercenaryTable.StepFighting);
-        _ctx.Store.Save(player);
+    private static void CaptureRecall(Player player, int slot)
+    {
+        if (Get(player, TaskLevelPassBase + slot) > 0) return;
+        if (player.Extra.GetValueOrDefault(RecallKey) is not JsonObject snapshots)
+        {
+            snapshots = new JsonObject();
+            player.Extra[RecallKey] = snapshots;
+        }
+        var snapshot = new JsonObject();
+        for (int offset = MercenaryTable.TaskSettlementClear; offset <= MercenaryTable.TaskMax; offset++)
+        {
+            int value = Get(player, offset);
+            if (value != 0) snapshot[offset.ToString()] = value;
+        }
+        snapshots[slot.ToString()] = snapshot;
+    }
 
-        Log.Info($"[session {session.Id}] Mercenary_Recall(332) 回溯到节点 {nodeId}，"
-               + $"本周次数 {left} → {left - 1}");
+    private JsonObject? RecallSnapshot(Player player, int slot)
+    {
+        int week = _table.CurrentWeekId(Now());
+        if (slot < 1 || slot > _table.LevelsInWeek(week).Count ||
+            Get(player, MercenaryTable.TaskCurWeekId) != week ||
+            Get(player, MercenaryTable.TaskStep) != MercenaryTable.StepFighting ||
+            Get(player, TaskLevelPassBase + slot) == 0)
+            return null;
 
-        PushState(session, player);
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject());
-        return Task.CompletedTask;
+        return (player.Extra.GetValueOrDefault(RecallKey) as JsonObject)?[slot.ToString()] as JsonObject;
+    }
+
+    private static int SnapshotValue(JsonObject snapshot, int offset) =>
+        ReadInt(snapshot[offset.ToString()]);
+
+    private static JsonArray RecallValues(JsonObject snapshot, int offset, int count, bool omitEmpty = false)
+    {
+        var values = new JsonArray();
+        for (int i = 1; i <= count; i++)
+        {
+            int value = SnapshotValue(snapshot, offset + i);
+            if (!omitEmpty || value != 0) values.Add(value);
+        }
+        return values;
     }
 
     /// <summary>
@@ -930,75 +862,34 @@ public sealed class MercenaryFeature : IGameFeature
     ///     if nLevelId == nLevel then return idx &lt;= maxIdx end
     /// </code>
     /// ⇒ 服务端按同一公式复核（<see cref="SkipScorePerLevel"/>）。
-    /// ★ 本服用「关卡 id 在表里的相对位置」近似 <c>idx</c> ——
-    /// 因为 <c>tbLevelIds</c> 来自 <c>MercenaryTower.LevelIds</c>（每周不同），
-    /// 而服务端已按公式反解当前周，取那一周的清单即可。
-    ///
     /// <para><b>回包 <c>{tbAward}</c></b></para>
     /// <c>MercenaryLogic.lua:798</c> <c>if tbParam.tbAward and next(tbParam.tbAward) then</c>
     /// ⇒ 用 <c>next()</c> 判空 ⇒ **空数组安全**（不会开空奖励弹窗）。
     /// </summary>
     internal Task OnSkipLevel(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        var body = param as JsonObject;
-        int levelId = ReadInt(body?["nLevelId"]);
-
-        var level = _table.LevelOf(levelId);
-        if (level is null)
+        if (session.Tag is not Player player || param is not JsonObject request) return Task.CompletedTask;
+        int week = ReadInt(request["nWeekId"]);
+        int id = ReadInt(request["nLevelId"]);
+        lock (player)
         {
-            Log.Warn($"[session {session.Id}] Mercenary_SkipLevel(333) levelId={levelId} 查不到配置，拒绝");
-            _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nError"] = ErrGeneric });
-            return Task.CompletedTask;
+            int slot = PlayableSlot(player, week, id);
+            int best = Math.Max(Get(player, MercenaryTable.TaskCacheLastWeekMoney),
+                Get(player, MercenaryTable.TaskWeekMoney));
+            if (slot == 0 || slot > best / SkipScorePerLevel || Get(player, TaskLevelPassBase + slot) > 0)
+                return Error(session, cmd);
+            var level = _table.LevelOf(id)!;
+            var changes = new List<KeyValuePair<uint, int>>();
+            using var mutation = new ActivityMutation(player);
+            CaptureRecall(player, slot);
+            RecordPass(player, slot, changes);
+            RefreshScore(player, week, changes);
+            var granted = _ctx.Rewards.Grant(player, level.FixAward, RewardSource.Extra);
+            if (!Save(player, mutation)) return Error(session, cmd);
+            GameNotify.PushRewards(session, player, granted);
+            GameNotify.PushTaskValues(session, changes);
+            return Reply(session, cmd, new JsonObject { ["tbAward"] = AwardRows(granted) });
         }
-
-        // ★ 按客户端同一公式复核积分门槛
-        int lastWeek = Get(player, MercenaryTable.TaskCacheLastWeekMoney);
-        int thisWeek = Get(player, MercenaryTable.TaskWeekMoney);
-        int maxIdx = Math.Max(lastWeek, thisWeek) / SkipScorePerLevel;
-        int idx = _table.LevelIndexInWeek(levelId);
-
-        if (idx <= 0 || idx > maxIdx)
-        {
-            Log.Warn($"[session {session.Id}] Mercenary_SkipLevel(333) 关卡 {levelId} 序号 {idx}"
-                   + $" 超过可跳上限 {maxIdx}（积分 上周 {lastWeek} / 本周 {thisWeek}），拒绝");
-            _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["nError"] = ErrGeneric });
-            return Task.CompletedTask;
-        }
-
-        // 跳关等同通关：记次数 + 发固定奖励（★ 不给首通奖励 —— 跳过去的不算首通体验）
-        int slot = levelId % LevelPassSlots + 1;
-        var changed = new List<KeyValuePair<uint, int>>();
-        WriteSlot(player, changed, TaskLevelPassBase + slot,
-                  Get(player, TaskLevelPassBase + slot) + 1);
-        WriteSlot(player, changed, TaskWeekLevelPassBase + slot,
-                  Get(player, TaskWeekLevelPassBase + slot) + 1);
-
-        var granted = new RewardGrantResult();
-        if (level.FixAward.Count > 0)
-            _ctx.Rewards.Grant(player, level.FixAward, RewardSource.Extra, granted);
-
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] Mercenary_SkipLevel(333) 跳过关卡 {levelId}"
-               + $"（序号 {idx} ≤ 上限 {maxIdx}），发奖 {granted.Rewards.Count} 项");
-
-        GameNotify.PushRewards(session, player, granted);
-        GameNotify.PushTaskValues(session, changed);
-
-        // ★ tbAward 用 next() 判空 ⇒ 空数组安全
-        var award = new JsonArray();
-        foreach (var r in granted.Rewards)
-        {
-            var one = new JsonArray();
-            foreach (int v in r.ToTuple())
-                one.Add(v);
-            award.Add(one);
-        }
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["tbAward"] = award });
-        return Task.CompletedTask;
     }
 
     /// <summary>读一个整数字段；非 <c>JsonValue</c> 一律回退（不抛）。</summary>
@@ -1036,8 +927,15 @@ public sealed class MercenaryFeature : IGameFeature
     }
 
     /// <summary>把塔界面要读的几个任务值推给客户端（pf 1026）。</summary>
-    private static void PushState(ClientSession session, Player player)
+    private static void PushState(ClientSession session, Player player, bool full = false)
     {
+        if (full)
+        {
+            GameNotify.PushTaskValues(session, Enumerable.Range(0, MercenaryTable.TaskMax + 1)
+                .Select(offset => new KeyValuePair<uint, int>(Player.ComposeTaskId(MercenaryTable.Group, offset),
+                    Get(player, offset))).ToArray());
+            return;
+        }
         var kv = new List<KeyValuePair<uint, int>>();
         foreach (int off in new[]
         {
@@ -1062,6 +960,128 @@ public sealed class MercenaryFeature : IGameFeature
         _ctx.LuaCalls.CallClient(session, cmd, new JsonObject { ["bStart"] = false });
         Log.Warn($"[session {session.Id}] LuaCall {cmd} 佣兵开始被拒：{reason}");
     }
+
+    private int PlayableSlot(Player player, int week, int level)
+    {
+        if (week <= 0 || week != _table.CurrentWeekId(Now()) ||
+            Get(player, MercenaryTable.TaskCurWeekId) != week ||
+            Get(player, MercenaryTable.TaskStep) != MercenaryTable.StepFighting ||
+            _table.LevelOf(level) is null)
+            return 0;
+        int slot = _table.LevelIndexInWeek(level, week);
+        return slot <= LevelPassSlots && (slot == 1 || slot > 1 &&
+            Get(player, TaskLevelPassBase + slot - 1) > 0) ? slot : 0;
+    }
+
+    private static bool MatchesBattle(Player player, int week, int level) =>
+        Get(player, EnterWeek) == week && Get(player, EnterLevel) == level;
+
+    private static string? BattleToken(Player player) =>
+        player.Extra.GetValueOrDefault(BattleTokenKey) is JsonValue value &&
+        value.TryGetValue<string>(out var token) ? token : null;
+
+    private static string? RequestToken(JsonObject request) =>
+        request["battleToken"] is JsonValue value && value.TryGetValue<string>(out var token) ? token : null;
+
+    private static void ClearBattle(Player player)
+    {
+        player.Extra.Remove(BattleTokenKey);
+        Set(player, EnterWeek, 0);
+        Set(player, EnterLevel, 0);
+    }
+
+    private static void RecordPass(Player player, int slot, List<KeyValuePair<uint, int>> changes)
+    {
+        WriteSlot(player, changes, TaskLevelPassBase + slot, Get(player, TaskLevelPassBase + slot) + 1);
+        WriteSlot(player, changes, TaskWeekLevelPassBase + slot, Get(player, TaskWeekLevelPassBase + slot) + 1);
+    }
+
+    private static void ApplyBattleResult(Player player, JsonObject request, List<KeyValuePair<uint, int>> changes)
+    {
+        if (request["tbBS"] is JsonObject state)
+        {
+            for (int i = 1; i <= TeamSlots; i++)
+            {
+                var blood = state["blood"] switch
+                {
+                    JsonArray slots when i <= slots.Count => slots[i - 1],
+                    JsonObject sparse => sparse[i.ToString()],
+                    _ => null,
+                };
+                if (blood is not JsonValue value || !value.TryGetValue<int>(out int health) || health is < 0 or > 100)
+                    continue;
+                WriteSlot(player, changes, BloodBase + i, health);
+                if (state["shield"] is JsonValue shield && shield.TryGetValue<int>(out int percent) && percent is >= 0 and <= 100)
+                    WriteSlot(player, changes, ShieldBase + i, percent);
+            }
+        }
+        foreach (int buff in ReadIdArray(request["tbActiveBuff"]))
+        {
+            for (int i = 1; i <= BuffSlots; i++)
+            {
+                int offset = TaskBuffIdsBase + i;
+                int value = Get(player, offset);
+                if ((value & 1) != 0 || (value >> 1) != buff) continue;
+                WriteSlot(player, changes, offset, value | 1);
+                break;
+            }
+        }
+    }
+
+    private int RefreshScore(Player player, int week, List<KeyValuePair<uint, int>> changes)
+    {
+        int basic = _table.LevelsInWeek(week).Select((level, index) => Get(player, TaskLevelPassBase + index + 1) > 0
+            ? _table.LevelOf(level)?.BasicScore ?? 0 : 0).Sum();
+        int bonus = Enumerable.Range(1, BuffSlots)
+            .Select(slot => Get(player, TaskDebuffIdsBase + slot))
+            .Where(value => (value & 1) != 0)
+            .Select(value => value >> 1).Sum(_table.ScoreBonusOf);
+        int score = (int)Math.Ceiling(basic * (100L + bonus) / 100.0);
+        WriteSlot(player, changes, BaseScore, basic);
+        WriteSlot(player, changes, BonusPercent, bonus);
+        WriteSlot(player, changes, CurrentScore, score * 100);
+        return score;
+    }
+
+    private RewardGrantResult GrantScore(Player player, int count) =>
+        count == 0 ? new RewardGrantResult() : _ctx.Rewards.Grant(player, _table.WeekRewards.Select(
+            row => new[] { row[0], row[1], row[2], row[3], checked(row[4] * count) }), RewardSource.Extra);
+
+    private static JsonArray AwardRows(RewardGrantResult granted)
+    {
+        var rows = new JsonArray();
+        foreach (var reward in granted.Rewards)
+        {
+            var tuple = new JsonArray();
+            foreach (int value in reward.ToTuple()) tuple.Add(value);
+            rows.Add(tuple);
+        }
+        return rows;
+    }
+
+    private bool Save(Player player, ActivityMutation mutation)
+    {
+        try
+        {
+            _ctx.Store.SaveRequired(player);
+            mutation.Commit();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[佣兵] 保存失败：{ex.Message}");
+            return false;
+        }
+    }
+
+    private Task Reply(ClientSession session, int cmd, JsonObject payload)
+    {
+        _ctx.LuaCalls.CallClient(session, cmd, payload);
+        return Task.CompletedTask;
+    }
+
+    private Task Error(ClientSession session, int cmd, string? token = null) =>
+        Reply(session, cmd, new JsonObject { ["nError"] = ErrGeneric, ["battleToken"] = token });
 
     internal static string StepName(int step) => step switch
     {

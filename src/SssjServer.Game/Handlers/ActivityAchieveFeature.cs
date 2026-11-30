@@ -41,12 +41,7 @@ namespace SssjServer.Game.Handlers;
 /// 弹窗是客户端自己按 <c>AchievementOther.awardsList</c> 拼的（§4.5）
 /// ⇒ 回包只要 <c>{nMission, nError}</c>；但服务端**必须真的发那些道具**（走 pf 1031/1032）。
 ///
-/// <para><b>4. ★★ 已知边界：进度不会自动增长（与成就域整体同一个缺口）</b></para>
-/// 判定值 <c>GetTaskPro(18, missionId)</c> 的 bit1..31 需要各玩法**埋点累加**，
-/// 而 <c>achieveType</c> 的语义（76/137/75/…）**未取证**（§4.6/§4.7）。
-/// ⇒ 本实现做的是**领奖闸门**：进度够就能领、不够正确拒绝、领过不能重领。
-/// 进度怎么涨是独立的一件事（`MissionFeature.DerivedProgress` 也只实现了「通关次数」一种）。
-/// ★ GM 可用 <c>gmsrv.sh 'task 18 &lt;成就id&gt; &lt;(进度&lt;&lt;1)|已领bit&gt;'</c> 造进度来验收。
+/// <para>永久八日签到在登录时同步累计进度。其他玩法的成就由各玩法登记进度。</para>
 /// </summary>
 public sealed class ActivityAchieveFeature : IGameFeature
 {
@@ -74,6 +69,10 @@ public sealed class ActivityAchieveFeature : IGameFeature
     /// <summary>进度不足。</summary>
     public const int ErrNotFinished = 3;
 
+    private const string EightDayLastLoginKey = "eightDaySignInLastDay";
+
+    internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
+
     private GameFeatureContext _ctx = null!;
     private ActivityAchieveTable _activities = ActivityAchieveTable.Empty;
 
@@ -91,7 +90,116 @@ public sealed class ActivityAchieveFeature : IGameFeature
     {
         _ctx = ctx;
         _activities = ActivityAchieveTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory));
+        ctx.ActivityAwards = this;
+        ctx.OnPlayerPrepare(RecordEightDayLogin);
         ctx.AddFunctionCoHandler(UpFunction, OnGetAward);
+    }
+
+    private void RecordEightDayLogin(ClientSession session, Player player)
+    {
+        var ids = _activities.AchievesOf(ActivityAchieveTable.EightDaySignInActivity);
+        if (ids.Count == 0)
+            return;
+
+        lock (player)
+        {
+            const int group = ActivityAchieveTable.AchieveGroup;
+            int today = ActivityHubFeature.DateKey(Clock());
+            player.Extra.TryGetValue(EightDayLastLoginKey, out var storedDay);
+            int lastDay = ReadInt(storedDay);
+            var tasks = ids.Select(id => (Id: id, Value: player.GetTask(group, id))).ToArray();
+            int days = Math.Clamp(tasks.Max(task => MissionFeature.ProgressOf(task.Value)), 0, ids.Count);
+
+            // An older save may already have progress without a recorded login date.
+            // Preserve that progress and start tracking from this login.
+            if (today > lastDay && (lastDay != 0 || days == 0))
+                days = Math.Min(days + 1, ids.Count);
+
+            var changes = tasks.Select(task => (task.Id, Current: task.Value,
+                Next: MissionFeature.ComposeTaskValue(days, MissionFeature.ClaimedOf(task.Value))))
+                .Where(task => task.Current != task.Next).ToArray();
+            bool recordDay = lastDay == 0 || (today > lastDay && changes.Length > 0);
+            if (!recordDay && changes.Length == 0)
+                return;
+
+            using var mutation = new ActivityMutation(player);
+            foreach (var task in changes)
+                player.SetTask(group, task.Id, task.Next);
+            if (recordDay)
+                player.Extra[EightDayLastLoginKey] = JsonValue.Create(today);
+            _ctx.Store.SaveRequired(player);
+            mutation.Commit();
+        }
+    }
+
+    internal string GmClaimEligible(Player player, GmUnlockReport report, int activityId, out RewardGrantResult reward)
+    {
+        var ids = _activities.AchievesOf(activityId);
+        if (ids.Count == 0) throw new ArgumentException("没有找到支持批量领奖的单机活动编号。");
+        reward = new RewardGrantResult();
+        int claimed = ClaimEligible(player, report, activityId, ids, reward);
+        return claimed == 0 ? "该活动当前没有可领取的成就奖励。"
+            : $"已领取活动 {activityId} 的 {claimed} 项成就奖励。重新打开活动页面可查看。";
+    }
+
+    internal string GmClaimReplayAwards(Player player, GmUnlockReport report, out RewardGrantResult reward)
+    {
+        reward = new RewardGrantResult();
+        int claimed = 0;
+        foreach (int activityId in _activities.ActivityIds.Order())
+        {
+            if (ReplayTower(activityId, EarlierTowerMissions.TowerForActivity(activityId)) == 0) continue;
+            claimed += ClaimEligible(player, report, activityId, _activities.AchievesOf(activityId), reward);
+        }
+
+        return claimed == 0 ? "当前没有可领取的往期活动任务奖励。"
+            : $"已领取 {claimed} 项往期活动任务奖励。重新打开活动页面可查看。";
+    }
+
+    private int ClaimEligible(Player player, GmUnlockReport report, int activityId,
+        IReadOnlyList<int> ids, RewardGrantResult reward)
+    {
+        int earlierTower = EarlierTowerMissions.TowerForActivity(activityId);
+        int towerId = ReplayTower(activityId, earlierTower);
+        if (towerId > 0)
+        {
+            var changes = new List<KeyValuePair<uint, int>>();
+            Tower21Missions.RefreshDaily(player, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), changes, towerId);
+            if (earlierTower > 0) EarlierTowerMissions.Sync(player, _ctx, towerId, changes);
+            if (towerId is >= 17 and <= 21) Tower21Missions.SyncSp(player, _ctx.Missions, changes, towerId);
+            else if (towerId >= 22) Tower21Missions.SyncWarChessScore(player, _ctx.Missions, changes, towerId - 21);
+            if (towerId == 17) Tower21Missions.SyncTower17Items(player, _ctx.Missions, changes);
+            if (towerId == 18) Tower21Missions.SyncTower18Items(player, _ctx.Missions, changes);
+            if (towerId == 19) Tower21Missions.SyncTower19Card(player, _ctx.Missions, changes);
+            if (towerId == 20) Tower21Missions.SyncTower20Card(player, _ctx.Missions, changes);
+            foreach (var change in changes) report.NoteTask(change.Key, change.Value);
+        }
+
+        int claimed = 0;
+        foreach (int id in ids.Distinct())
+        {
+            var entry = _ctx.Missions.GetAchieveOther(id);
+            if (entry is null) continue;
+            int required = entry.RequiredCount(achieveKey: true);
+            int current = player.GetTask(ActivityAchieveTable.AchieveGroup, id);
+            int progress = MissionFeature.ProgressOf(current);
+            if (required <= 0 || progress < required || MissionFeature.ClaimedOf(current) != 0) continue;
+            var awards = entry.Rewards.Where(row => row.Length >= 5 && row[4] > 0).ToArray();
+            if (awards.Length == 0) continue;
+            int before = reward.Rewards.Count;
+            _ctx.Rewards.Grant(player, awards, RewardSource.Extra, reward);
+            var granted = reward.Rewards.Skip(before).GroupBy(item => ((long)item.Genre, (long)item.Detail, (long)item.Particular, (long)item.Level))
+                .ToDictionary(group => group.Key, group => group.Sum(item => (long)item.Count));
+            var expected = awards.GroupBy(row => ((long)row[0], (long)row[1], (long)row[2], (long)row[3]));
+            if (expected.Any(group => granted.GetValueOrDefault(group.Key) != group.Sum(row => (long)row[4])) ||
+                player.Money.Values.Any(balance => balance < 0))
+                throw new ArgumentException("活动奖励暂时无法完整发放，本次领取未保存。请检查背包和货币余额。");
+            int value = MissionFeature.ComposeTaskValue(progress, 1);
+            player.SetTask(ActivityAchieveTable.AchieveGroup, id, value);
+            report.NoteTask(Player.ComposeTaskId(ActivityAchieveTable.AchieveGroup, id), value);
+            claimed++;
+        }
+        return claimed;
     }
 
     /// <summary>只处理 <c>nType == 1</c>；其余（含活动 8 的 <c>nType=4</c>）交回主 handler。</summary>
@@ -121,17 +229,42 @@ public sealed class ActivityAchieveFeature : IGameFeature
     {
         lock (player)
         {
-            if (activityId == 262)
+            int earlierTower = EarlierTowerMissions.TowerForActivity(activityId);
+            if (earlierTower > 0 || activityId is 205 or 210 or 222 or 224 or 239 or 262 or 276 or 285)
             {
+                int towerId = ReplayTower(activityId, earlierTower);
+                using var mutation = new ActivityMutation(player);
                 var changes = new List<KeyValuePair<uint, int>>();
-                bool reset = Tower21Missions.RefreshDaily(player, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), changes);
-                Tower21Missions.SyncSp(player, _ctx.Missions, changes);
-                if (reset || changes.Count > 0) _ctx.Store.Save(player);
+                bool reset = Tower21Missions.RefreshDaily(player, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), changes, towerId);
+                if (earlierTower > 0) EarlierTowerMissions.Sync(player, _ctx, towerId, changes);
+                if (towerId is >= 17 and <= 21) Tower21Missions.SyncSp(player, _ctx.Missions, changes, towerId);
+                else if (towerId >= 22) Tower21Missions.SyncWarChessScore(player, _ctx.Missions, changes, towerId - 21);
+                if (towerId == 17) Tower21Missions.SyncTower17Items(player, _ctx.Missions, changes);
+                if (towerId == 18) Tower21Missions.SyncTower18Items(player, _ctx.Missions, changes);
+                if (towerId == 19) Tower21Missions.SyncTower19Card(player, _ctx.Missions, changes);
+                if (towerId == 20) Tower21Missions.SyncTower20Card(player, _ctx.Missions, changes);
+                try
+                {
+                    if (reset || changes.Count > 0) _ctx.Store.SaveRequired(player);
+                    mutation.Commit();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"[tower{towerId}] Failed to save activity progress: {ex.Message}");
+                    Fail(session, ErrNotExist);
+                    return Task.CompletedTask;
+                }
                 if (changes.Count > 0) GameNotify.PushTaskValues(session, changes);
             }
             return ClaimLocked(session, player, activityId, achieveId);
         }
     }
+
+    private static int ReplayTower(int activityId, int earlierTower) => activityId switch
+    {
+        205 => 16, 210 => 17, 222 => 18, 224 => 19, 239 => 20, 262 => 21, 276 => 22, 285 => 23,
+        _ => earlierTower,
+    };
 
     private Task ClaimLocked(ClientSession session, Player player, int activityId, int achieveId)
     {
@@ -177,10 +310,21 @@ public sealed class ActivityAchieveFeature : IGameFeature
         }
 
         // ⑤ 置 bit0（保留进度），发奖
+        using var mutation = new ActivityMutation(player);
         int newValue = MissionFeature.ComposeTaskValue(progress, 1);
         player.SetTask(ActivityAchieveTable.AchieveGroup, achieveId, newValue);
         var granted = _ctx.Rewards.Grant(player, entry.Rewards, RewardSource.Extra);
-        _ctx.Store.Save(player);
+        try
+        {
+            _ctx.Store.SaveRequired(player);
+            mutation.Commit();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[activity] Failed to save reward {activityId}/{achieveId}: {ex.Message}");
+            Fail(session, ErrNotExist);
+            return Task.CompletedTask;
+        }
 
         // ★★ 先推数据、再回包 —— 客户端回调不收参数、靠重读 group 18 变灰按钮（类注释 §2）
         GameNotify.PushTaskValues(session, new[]

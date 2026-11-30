@@ -372,6 +372,7 @@ public sealed partial class HouseFeature : IGameFeature
             (s, p) => HandleDeletePlan(new SessionAdapter(s), p));
 
         // 装修域的 5 条 LuaCall
+        ctx.MapFunction(FreeThemeFunction, OnFreeThemes);
         ctx.MapLuaCall(BuyThemeCmd, OnBuyTheme);
         ctx.MapLuaCall(CheckThemeCmd, OnCheckTheme);
         ctx.MapLuaCall(ClickItemCmd, OnClickItem);
@@ -1071,7 +1072,15 @@ public sealed partial class HouseFeature : IGameFeature
                 .Select(f => BuildFurniture(state.Furniture.First(old => old.ObjId == f.ObjId))));
         }
         bool plansChanged = UpdatePlans(player, next, req, reply, session.Id, acceptedLayout);
-        if (WriteState(player, next) || plansChanged) _ctx?.Store.Save(player);
+        bool layoutChanged = WriteState(player, next);
+        if (_ctx is not null && (layoutChanged || plansChanged))
+        {
+            var birthdayTasks = new List<KeyValuePair<uint, int>>();
+            if (acceptedLayout && layoutChanged && !state.Furniture.SequenceEqual(next.Furniture))
+                BirthdayProgress.Add(_ctx.Missions, player, 238, 1, birthdayTasks);
+            _ctx.Store.Save(player);
+            if (session is SessionAdapter adapter) GameNotify.PushTaskValues(adapter.Inner, birthdayTasks);
+        }
         reply.NewRooms.AddRange(BuildResponse(player.Roleid, next, player).HouseInfo!.RoomList);
         if (req.Rooms.Any(r => r.GirlIds.Count > 0))
             Log.Warn($"[session {session.Id}] UpdateHouseReq legacy girls not applied by NCafe placement handler");
@@ -1129,7 +1138,7 @@ public sealed partial class HouseFeature : IGameFeature
         // 客户端 OnUpdateRoom（RVA 0x1D696F0）只读 roomId / themeId / furnitureIds，
         // 压根不读 girlIds 与 friendGirlId（那两个字段属于 RoomDiyManager / HouseManager 那条链），
         // 所以这里不写 girlIds（空 repeated 不占字节），friendGirlId 写 0 表示「明确没有好友少女」。
-        foreach (int roomId in HouseRooms.Ids)
+        foreach (int roomId in HouseRooms.Ids.Append(OutdoorRoomId))
         {
             var room = new roomData
             {

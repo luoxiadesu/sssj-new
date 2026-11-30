@@ -48,10 +48,12 @@ public sealed class ChapterStoryFeature : IGameFeature
             // Story replay is not a new combat clear and never consumes stamina.
             int composed = MapList.Compose(7, Math.Max(1, MapList.PassCount(previous)));
             player.Levels[map] = composed;
+            var starProgress = ChapterStarAwards.Refresh(_ctx.Chapters, player, chapter, diff);
             var coffee = CafeBizFeature.RefreshCoffeeConditions(_cafe, player);
             var stories = GirlLoveFeature.UnlockStories(_love, player);
             _ctx.Store.Save(player);
             GameNotify.PushChapter(session, map, composed);
+            if (starProgress is { } stars) GameNotify.PushTaskValues(session, new[] { stars });
             GameNotify.PushRewards(session, player, rewards);
             if (coffee.Count > 0) GameNotify.PushTaskValues(session, coffee);
             if (stories.Count > 0) GameNotify.PushTaskValues(session, stories);

@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using SssjServer.Game.Config;
 using SssjServer.Game.Handlers;
 using Xunit;
@@ -513,12 +513,18 @@ public class WeaponFeatureTests
     // ================= nCmd 4/5：校准 =================
 
     [Fact]
-    public async Task 校准_两步都回执成功()
+    public async Task 校准_真实扣料并发布候选后确认()
     {
         using var h = await FeatureHarness.CreateAsync("weapon-recast");
-        SeedWeapon(h, 1001);
+        var target = SeedWeapon(h, 1001);
+        // Exercise the transaction with an explicit synthetic pool; real resource generation is disabled.
+        h.Module.Rewards.WeaponCalibration!.Get(target)!.CanGenerate = true;
+        h.Player.Items.Add(new Item { Guid = 1002, Genre = 7, Detail = 8, Particular = 1, Level = 4, Count = 3 });
+        h.Player.SetMoney(2, 10000);
 
         await SendAsync(h, "{\"nCmd\":4,\"nGuid\":1001}");
+        Assert.Equal(7500, h.Player.GetMoney(2));
+        Assert.Contains(target.Skills, s => s.SkillType == 4);
         var r4 = Reply(h);
         Assert.Equal(WeaponFeature.ErrOk, r4["nError"]!.GetValue<int>());
         Assert.Equal(WeaponFeature.CmdRecast, r4["nCmd"]!.GetValue<int>());

@@ -371,7 +371,7 @@ public sealed partial class CafePetFeature
 
         int begin = player.GetTask(PetTourTable.Group, PetTourTable.TaskTimeOff + index);
         long elapsed = now - begin;
-        long need = (long)area.Hour * 3600;
+        long need = CafePetBuffEffects.TourSeconds(player, _ctx.Options.SettingDirectory, area.Hour);
         if (begin <= 0 || elapsed < need)
         {
             Log.Warn($"[session {session.Id}] {Function}/CheckTourIsSuccess 栏位 {index} 还没到点：" +
@@ -472,25 +472,24 @@ public sealed partial class CafePetFeature
                 awards.Add(reward.Award.ToArray());
         }
 
-        var granted = _ctx.Rewards.Grant(player, awards, RewardSource.Extra);
+        RewardGrantResult granted = new();
+        int done = 0, doneTask = 0, nextTour = 0;
+        if (!TryPetChange(session, player, state, () =>
+        {
+            granted = _ctx.Rewards.Grant(player, awards, RewardSource.Extra);
 
-        // ---- 该品阶完成次数 +1（栏位解锁条件 1 读它）----
-        int doneTask = PetTourTable.TaskCompleteNumOff + area.Rare;
-        int done = player.GetTask(PetTourTable.Group, doneTask) + 1;
-        player.SetTask(PetTourTable.Group, doneTask, done);
+            // ---- 该品阶完成次数 +1（栏位解锁条件 1 读它）----
+            doneTask = PetTourTable.TaskCompleteNumOff + area.Rare;
+            done = player.GetTask(PetTourTable.Group, doneTask) + 1;
+            player.SetTask(PetTourTable.Group, doneTask, done);
 
-        // ---- 栏位重置为「可再出发」，并重抽任务与奖励 ----
-        for (int i = 1; i <= PetTourTable.PetsPerTour; i++)
-            player.SetTask(PetTourTable.Group, FormationTask(index, i), 0);
-        player.SetTask(PetTourTable.Group, PetTourTable.TaskTimeOff + index, 0);
-        player.SetTask(PetTourTable.Group, PetTourTable.TaskStateOff + index, PetTourTable.StateIdle);
+            nextTour = ResetTourSlot(player, area);
 
-        int nextTour = RollTourId(area, player, index);
-        player.SetTask(PetTourTable.Group, PetTourTable.TaskTourIdOff + index, nextTour);
-        RollAwards(player, index, nextTour);
+            state.Write(player);
+            AdvancePetEvent(player, 251, 1, 0, Clock());
+            AdvancePetEvent(player, 252, 1, area.Rare, Clock());
 
-        state.Write(player);
-        _ctx.Store.Save(player);
+        })) { PetError(session); return; }
 
         GameNotify.PushRewards(session, player, granted);
         PushTourTasks(session, player, index);
@@ -508,6 +507,19 @@ public sealed partial class CafePetFeature
         if (!granted.IsEmpty)
             GameNotify.ShowRewardBox(_ctx.LuaCalls, session, granted);
         Reply(session, RspCompleteTour, new JsonObject { ["nIndex"] = index });
+    }
+
+    private int ResetTourSlot(Player player, TourAreaRow area)
+    {
+        int index = area.Index;
+        for (int i = 1; i <= PetTourTable.PetsPerTour; i++)
+            player.SetTask(PetTourTable.Group, FormationTask(index, i), 0);
+        player.SetTask(PetTourTable.Group, PetTourTable.TaskTimeOff + index, 0);
+        player.SetTask(PetTourTable.Group, PetTourTable.TaskStateOff + index, PetTourTable.StateIdle);
+        int nextTour = RollTourId(area, player, index);
+        player.SetTask(PetTourTable.Group, PetTourTable.TaskTourIdOff + index, nextTour);
+        RollAwards(player, index, nextTour);
+        return nextTour;
     }
 
     // =================================================================
