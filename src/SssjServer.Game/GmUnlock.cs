@@ -1,5 +1,6 @@
 using SssjServer.Core;
 using SssjServer.Game.Config;
+using SssjServer.Game.Handlers;
 
 namespace SssjServer.Game;
 
@@ -379,7 +380,9 @@ public sealed class GmUnlock
     /// 所以这里一律只塞进背包 —— 表现是「背包里有 707 个家具道具，但咖啡馆家具没解锁」。
     /// 这不影响任何链路，等实现 <c>ItemFlushFlag nCmd=2</c> 的逐类效果后会自然对齐。
     /// </summary>
-    public GmUnlockReport ApplyItems(Player player)
+    public GmUnlockReport ApplyItems(Player player) => ApplyItems(player, suppliesOnly: false);
+
+    internal GmUnlockReport ApplyItems(Player player, bool suppliesOnly)
     {
         var report = new GmUnlockReport();
         if (_items.Count == 0)
@@ -399,8 +402,10 @@ public sealed class GmUnlock
 
         foreach (var tpl in _items.All)
         {
+            if (suppliesOnly && (tpl.G <= 4 || tpl.AutoUse)) continue;
             if (_items.TryGetMoneyId(tpl.G, tpl.D, tpl.P, tpl.L, out int moneyId))
             {
+                if (suppliesOnly) continue;
                 if (player.GetMoney(moneyId) != _options.GmMoneyAmount)
                 {
                     player.SetMoney(moneyId, _options.GmMoneyAmount);
@@ -416,7 +421,7 @@ public sealed class GmUnlock
             if (_options.GmSkipMissingIcon && _missingIcons.IsMissing(tpl.IconId))
             {
                 skippedIcon++;
-                if (byKey.TryGetValue((tpl.G, tpl.D, tpl.P, tpl.L), out var stale))
+                if (!suppliesOnly && byKey.TryGetValue((tpl.G, tpl.D, tpl.P, tpl.L), out var stale))
                 {
                     player.Items.Remove(stale);
                     byKey.Remove((tpl.G, tpl.D, tpl.P, tpl.L));
@@ -489,7 +494,7 @@ public sealed class GmUnlock
     /// <c>Detail=102</c> 那 1 张（卡名与洛可可同 <c>cc_gongshifu_luokeke</c>，疑为测试残留）。
     /// 理由见 <see cref="NormalEndGirlId"/> 的注释：客户端会因 <c>GirlIdNull</c> 返回 nil 而抛错。
     /// </summary>
-    public GmUnlockReport ApplyCards(Player player)
+    public GmUnlockReport ApplyCards(Player player, bool includePledgeCards = true)
     {
         var report = new GmUnlockReport();
         if (_cards.Count == 0)
@@ -512,6 +517,7 @@ public sealed class GmUnlock
 
         foreach (var card in _cards.All.OrderBy(c => c.D).ThenBy(c => c.P).ThenBy(c => c.L))
         {
+            if (!includePledgeCards && card.P == CardFeature.PldgeCardParticular) continue;
             if (!IsValidGirlId(card.D))
             {
                 skipped++;
@@ -565,8 +571,11 @@ public sealed class GmUnlock
             }
 
             SetTask(player, report, GirlTaskGroup(GirlVarGroup, girlId), GirlTaskId(girlId, GirlVarIsEndShow), 1);
-            SetTask(player, report, GirlTaskGroup(GirlVarGroup, girlId), GirlTaskId(girlId, GirlVarSuitCount),
-                    suitsByGirl[girlId].Count);
+            int group = GirlTaskGroup(GirlVarGroup, girlId);
+            int suitCountId = GirlTaskId(girlId, GirlVarSuitCount);
+            int count = suitsByGirl[girlId].Count;
+            if (!includePledgeCards) count = Math.Max(count, player.GetTask(group, suitCountId));
+            SetTask(player, report, group, suitCountId, count);
         }
 
         // ★ 看板娘：不设的话主城左上角的玩家头像是**纯白块**。
@@ -653,7 +662,7 @@ public sealed class GmUnlock
     /// 现网 <c>Chapter.txt</c> 是 495 关（163 关 × 难度 1/2/3 + 6 关 difficult=10，
     /// 章节 1..15 与 100）。
     /// </summary>
-    public GmUnlockReport ApplyLevels(Player player)
+    public GmUnlockReport ApplyLevels(Player player, bool mainStoryOnly = false, bool includeIntro = true)
     {
         var report = new GmUnlockReport();
         if (_chapters.Count == 0)
@@ -664,6 +673,8 @@ public sealed class GmUnlock
 
         foreach (var cfg in _chapters.All.OrderBy(c => c.Chapter).ThenBy(c => c.Index).ThenBy(c => c.Diff))
         {
+            if (mainStoryOnly && (cfg.Chapter >= 100 || cfg.Diff is < 1 or > 3)) continue;
+            if (!includeIntro && (cfg.Chapter < 1 || cfg.Index < 1)) continue;
             uint mapId = cfg.MapId;
             int cur = player.GetLevelStar(mapId);
             int composed = MapList.PassCount(cur) > 0

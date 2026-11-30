@@ -11,7 +11,7 @@ namespace SssjServer.Game.Handlers;
 /// <list type="table">
 ///   <item><term>31 <c>Rune_Enhance</c></term><description>强化（表里叫「融合」）—— 本轮实现</description></item>
 ///   <item><term>35 <c>Rune_Break</c></term><description>突破 —— 本轮实现</description></item>
-///   <item><term>33/34 重铸 + 用新技能</term><description>★ 池表已找到（见 §5），但属性阶梯语义未取证，后置</description></item>
+///   <item><term>33/34 重铸 + 用新技能</term><description>生成暂存结果，由玩家确认是否替换</description></item>
 ///   <item><term>30 <c>Rune_Equip</c></term><description>★ 硬阻塞：<c>RuneItem.weaponGuid</c> 无下发通道（<c>docs/05</c> §30.1）</description></item>
 ///   <item><term>32 <c>Rune_Sell</c></term><description>已由背包分解域实现</description></item>
 /// </list>
@@ -132,21 +132,23 @@ public sealed class RuneFeature : IGameFeature
     private RuneTable _runes = RuneTable.Empty;
 
     /// <summary>
-    /// 重铸抽词条的随机源。★ 用实例字段而非 <c>Random.Shared</c>，便于测试注入确定性种子。
+    /// 模块抽词条的随机源。正常运行使用线程安全的 Random.Shared，测试可替换。
     /// </summary>
-    private Random _rng = new();
+    private Random _rng = Random.Shared;
 
     public string Name => "符文养成（LuaCall 31 强化 / 35 突破）";
 
     public void Install(GameFeatureContext ctx)
     {
         _ctx = ctx;
+        ctx.RuneGrowth = this;
         _runes = RuneTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory));
 
         ctx.MapLuaCall(EnhanceCmd, OnEnhance);
         ctx.MapLuaCall(BreakCmd, OnBreak);
         ctx.MapLuaCall(RecastCmd, OnRecast);
         ctx.MapLuaCall(UseRecastCmd, OnUseRecast);
+        ctx.OnPlayerPrepare(RestoreUnlockedSkills);
     }
 
     /// <summary>测试用：注入确定性随机源。</summary>
@@ -163,6 +165,11 @@ public sealed class RuneFeature : IGameFeature
             return Task.CompletedTask;
 
         uint guid = ReadUInt((param as JsonObject)?["nGuid"]);
+        lock (player) return Enhance(session, cmd, player, guid);
+    }
+
+    private Task Enhance(ClientSession session, int cmd, Player player, uint guid)
+    {
         var (rune, row, err) = Resolve(player, guid);
         if (rune is null || row is null)
         {
@@ -200,9 +207,18 @@ public sealed class RuneFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        player.AddMoney(GoldMoneyId, -cost);
-        rune.EnhanceLevel = (uint)(curLevel + 1);
-        _ctx.Store.Save(player);
+        uint nextLevel = (uint)(curLevel + 1);
+        var skills = AddUnlockedSkills(rune, row, nextLevel);
+        if (!SaveRuneChange(player, () =>
+        {
+            player.AddMoney(GoldMoneyId, -cost);
+            rune.EnhanceLevel = nextLevel;
+            if (skills is not null) rune.Skills = skills;
+        }))
+        {
+            Fail(session, cmd, ErrGeneric);
+            return Task.CompletedTask;
+        }
 
         Log.Info($"[session {session.Id}] 符文强化 guid={guid}（{row.Rarity}★）："
                + $"Lv{curLevel} → Lv{rune.EnhanceLevel}（上限 {maxLevel}），金币 -{cost}");
@@ -309,46 +325,15 @@ public sealed class RuneFeature : IGameFeature
 
     // ================================================================ 33 重铸 / 34 用新技能
 
-    /// <summary>
-    /// 33 重铸（洗练）符文：花消耗重抽子技能词条。上行 <c>{rune = guid}</c>
-    /// （<c>UI_ModuleMain.lua:844</c> / <c>UI_GeneUpdate.lua:494</c>，第 3 实参 <c>true</c>）。
-    ///
-    /// <para><b>1. ★★★ 服务端只下发 skillId，不下发数值</b></para>
-    /// 这是本域最初被判「做不了」的那个卡点，本轮解除：
-    /// <code>
-    /// UI_GeneChoose.lua:61  local runeMagic = self.pRune:GetRuneSkillInfo(skillID)
-    /// dump.cs:542520        RuneItem.GetRuneSkillInfo(int skillId)
-    ///   → 0x01BA46AC get_breakLevel → 0x01BA46E4 ItemMgr.GetRuneSkillInfo(id, breakNum)
-    /// il2cpp_xref "Item/RuneSkillList.txt" → 0x15B20B0 Game.ItemMgr.RuneSkillInfoInit
-    /// </code>
-    /// ⇒ **客户端在 C# 侧自己加载 <c>RuneSkillList.txt</c>**，按 <c>(skillId, 突破等级)</c>
-    /// 反查那 6 个属性的阶梯值。这就是 Lua 侧 grep 不到那张表的原因。
-    /// ⇒ 服务端**只需抽出 skillId 列表**，属性数值完全由客户端算 ——
-    /// 「属性阶梯语义未取证」不再是阻塞。
-    ///
-    /// <para><b>2. 抽取规则</b></para>
-    /// <c>RuneSkillList.txt</c> 24 条，按 <c>RuneRarity</c> 1/2/3/4 **各 6 条**、
-    /// 每条只有一个属性列非空（= 一种词条），<c>Rate</c> 是权重。
-    /// ⇒ 先按符文星级过滤，再按 <c>Rate</c> 权重**不重复**抽 <see cref="MaxSubSkills"/> 条。
-    ///
-    /// <para><b>3. 存储：直接替换 <see cref="Item.Skills"/>（skilltype 2）</b></para>
-    /// 客户端 <c>AddItem</c> 对符文把 <c>skillinfo</c> 里 <c>skilltype ∈ {2,6}</c> 的条目
-    /// <c>List.Add</c> 进 <c>SubSkillID</c>（有 Count 保护、空数组安全）。
-    /// ★ 而 <c>skillinfo</c> 是「无条件先 Clear」的四字段之一（§0.3 红线）
-    /// ⇒ 重推时必须把**当前全部**子技能一起发（本实现每次都发完整列表）。
-    ///
-    /// <para><b>4. 错误约定：LuaCall 数字族（真值判断）</b></para>
-    /// <c>UI_ModuleMain.lua:850</c> <c>if tbParam.nError then</c> ⇒ 成功**绝不能带**。
-    /// ★ 成功后客户端 <c>:855</c> <c>UI.Open("UI_GeneChoose", …)</c> 打开对比界面，
-    /// 那个界面从 <c>GetRune(guid)</c> **重读本地缓存** ⇒ **先推 pf 1031 再回包**。
-    /// </summary>
+    /// <summary>Spend the recast cost once and store a preview without changing active skills.</summary>
     internal Task OnRecast(ClientSession session, int cmd, JsonNode? param)
     {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
+        if (session.Tag is not Player player) return Task.CompletedTask;
+        lock (player) return Recast(session, cmd, player, ReadUInt((param as JsonObject)?["rune"]));
+    }
 
-        // 上行字段名是 rune（不是 nGuid —— 与 31/35 不同，别抄错）
-        uint guid = ReadUInt((param as JsonObject)?["rune"]);
+    private Task Recast(ClientSession session, int cmd, Player player, uint guid)
+    {
         var (rune, row, err) = Resolve(player, guid);
         if (rune is null || row is null)
         {
@@ -356,34 +341,39 @@ public sealed class RuneFeature : IGameFeature
             Fail(session, cmd, ErrGeneric);
             return Task.CompletedTask;
         }
-
-        // ---- 校验消耗（Rune.txt 的 RecastGDPLN + RecastMoney）----
-        if (row.RecastMoneyCount > 0
-            && player.GetMoney(row.RecastMoneyId) < row.RecastMoneyCount)
+        if (rune.PendingRuneRecast is { } pending)
         {
-            Log.Warn($"[session {session.Id}] Rune_Recast(33) 货币不足：需要 "
-                   + $"{row.RecastMoneyId}×{row.RecastMoneyCount}、持有 "
-                   + $"{player.GetMoney(row.RecastMoneyId)}，拒绝");
-            Fail(session, cmd, ErrNotEnoughGold);
+            ReplyPreview(session, cmd, guid, pending);
             return Task.CompletedTask;
         }
+
+        // Currency-auto rewards live in Player.Money, not inventory stacks.
+        var moneyCosts = new Dictionary<int, int>();
+        if (row.RecastMoneyCount > 0) moneyCosts[row.RecastMoneyId] = row.RecastMoneyCount;
+        var itemCosts = new List<GdplN>();
         foreach (var need in row.RecastItems)
         {
-            int have = player.Items
-                .Where(i => i.Genre == (uint)need.G && i.Detail == (uint)need.D
-                         && i.Particular == (uint)need.P && i.Level == (uint)need.L)
-                .Sum(i => (int)i.Count);
-            if (have < need.N)
+            if (_ctx.ItemTemplates.TryGetMoneyId((uint)need.G, (uint)need.D, (uint)need.P, (uint)need.L, out int moneyId))
+                moneyCosts[moneyId] = checked(moneyCosts.GetValueOrDefault(moneyId) + need.N);
+            else itemCosts.Add(need);
+        }
+        foreach (var cost in moneyCosts)
+        {
+            if (ShopFeature.PoolOf(cost.Key).Sum(id => (long)player.GetMoney(id)) < cost.Value)
             {
-                Log.Warn($"[session {session.Id}] Rune_Recast(33) 材料不足："
-                       + $"({need.G},{need.D},{need.P},{need.L}) 需要 {need.N}、持有 {have}，拒绝");
-                Fail(session, cmd, ErrGeneric);
+                Fail(session, cmd, cost.Key == GoldMoneyId ? ErrNotEnoughGold : 20009);
                 return Task.CompletedTask;
             }
         }
+        foreach (var need in itemCosts)
+        {
+            long have = player.Items.Where(i => i.Genre == (uint)need.G && i.Detail == (uint)need.D
+                && i.Particular == (uint)need.P && i.Level == (uint)need.L).Sum(i => (long)i.Count);
+            if (have < need.N) { Fail(session, cmd, 20009); return Task.CompletedTask; }
+        }
 
-        // ---- 抽新词条 ----
-        var picked = RollSkills(row.Rarity);
+        // 校准的三个槽位独立抽取，同一词条可以出现多次。
+        var picked = RollSkills(row.Rarity, MaxSubSkills, allowDuplicates: true);
         if (picked.Count == 0)
         {
             Log.Warn($"[session {session.Id}] Rune_Recast(33) 星级 {row.Rarity} 在 "
@@ -392,111 +382,98 @@ public sealed class RuneFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        // ---- 扣消耗 ----
+        var preview = new RuneRecastPreview(Guid.NewGuid().ToString("N"), picked.ToArray());
         var changed = new List<Item>();
         var removed = new List<Item>();
-        foreach (var need in row.RecastItems)
-            Consume(player, (uint)need.G, (uint)need.D, (uint)need.P, (uint)need.L,
-                    need.N, changed, removed);
-        if (row.RecastMoneyCount > 0)
-            player.AddMoney(row.RecastMoneyId, -row.RecastMoneyCount);
-
-        // ---- 替换子技能（skilltype 2）----
-        var before = rune.Skills.Select(k => k.SkillId).ToList();
-        rune.Skills = picked
-            .Select(id => new ItemSkill { SkillId = (uint)id, SkillLevel = 1, SkillType = RuneSkillType })
-            .ToList();
-        if (!changed.Contains(rune))
-            changed.Add(rune);
-
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] 符文重铸 guid={guid}（{row.Rarity}★）："
-               + $"[{string.Join(',', before)}] → [{string.Join(',', picked)}]；"
-               + $"消耗 货币{row.RecastMoneyId}×{row.RecastMoneyCount}"
-               + (row.RecastItems.Count > 0
-                   ? " + 材料 " + string.Join(',', row.RecastItems.Select(i => $"({i.G},{i.D},{i.P},{i.L})×{i.N}"))
-                   : ""));
-
-        // ★ 先推 1031（客户端 UI_GeneChoose 从本地缓存重读），再回包
-        if (removed.Count > 0)
-            GameNotify.PushItemsRemoved(session, removed);
-        GameNotify.PushItems(session, changed);
-        if (row.RecastMoneyCount > 0)
-            GameNotify.PushMoney(session, player, row.RecastMoneyId);
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject());
-        return Task.CompletedTask;
-    }
-
-    /// <summary>
-    /// 34 使用洗练后的技能（在「旧/新」对比界面点确认）。
-    /// 上行 <c>{rune = guid, usenew = true|false}</c>（<c>UI_GeneChoose.lua:168/172</c>）。
-    ///
-    /// <para><b>★★ 本服的语义与原厂略有不同（已论证）</b></para>
-    /// 原厂大概率把「重铸结果」暂存在服务端、由 34 决定是否落地。
-    /// 但本服 33 **已经直接落地**（因为客户端 <c>UI_GeneChoose</c> 从
-    /// <c>GetRune(guid)</c> 重读**本地缓存**渲染「新」栏 —— 不落地就没得看）。
-    /// ⇒ 34 在这里是**确认/放弃的记账**：
-    /// <list type="bullet">
-    ///   <item><c>usenew = true</c> —— 保留（33 已落地，无需再动）；</item>
-    ///   <item><c>usenew = false</c> —— 玩家想回退旧词条。★ **本服做不到**：
-    ///     33 落地时旧词条已被覆盖，而原厂的暂存通道（<c>ItemInfo</c> 里符文没有
-    ///     <c>recastskill</c> 那样的备份字段 —— 那两个字段属 <c>WeaponItem</c>）未取证。
-    ///     ⇒ 仍然**回成功包**（不回会卡界面），但日志记明「无法回退」。</item>
-    /// </list>
-    /// ★ 这是本域唯一的行为妥协，写在这里以免后人误以为是 bug。
-    ///
-    /// ★ 错误约定：LuaCall 数字族（<c>UI_GeneChoose.lua:178</c> <c>if tbParam.nError then</c>）
-    /// ⇒ 成功绝不能带。
-    /// ★★ 原厂服务端分支是 <c>if tbRet then CallClient(...) end</c>（可以不回包），
-    /// 但 <c>UI_GeneChoose.lua:182</c> 成功分支要把 <c>objUp_HaveClick</c> 复位
-    /// ⇒ **不回包会让按钮永久锁死**，所以本实现一律回包。
-    /// </summary>
-    internal Task OnUseRecast(ClientSession session, int cmd, JsonNode? param)
-    {
-        if (session.Tag is not Player player)
-            return Task.CompletedTask;
-
-        var body = param as JsonObject;
-        uint guid = ReadUInt(body?["rune"]);
-        bool useNew = body?["usenew"] is JsonValue v
-                      && (v.TryGetValue<bool>(out bool b) ? b
-                          : v.TryGetValue<int>(out int i) && i != 0);
-
-        var (rune, row, err) = Resolve(player, guid);
-        if (rune is null || row is null)
+        var changedMoney = new List<int>();
+        if (!SaveRuneChange(player, () =>
         {
-            Log.Warn($"[session {session.Id}] Rune_UseRecastSkill(34) guid={guid} {err}");
+            foreach (var need in itemCosts)
+                Consume(player, (uint)need.G, (uint)need.D, (uint)need.P, (uint)need.L,
+                        need.N, changed, removed);
+            foreach (var cost in moneyCosts)
+                if (!ShopFeature.TrySpendMoney(player, cost.Key, cost.Value, changedMoney))
+                    throw new InvalidOperationException("模块校准余额不足");
+            rune.PendingRuneRecast = preview;
+        }))
+        {
             Fail(session, cmd, ErrGeneric);
             return Task.CompletedTask;
         }
 
-        if (useNew)
-        {
-            Log.Info($"[session {session.Id}] Rune_UseRecastSkill(34) guid={guid} 保留新词条 "
-                   + $"[{string.Join(',', rune.Skills.Select(k => k.SkillId))}]");
-        }
-        else
-        {
-            // ★ 见方法注释：33 已落地、旧词条无备份通道 ⇒ 只能记日志
-            Log.Warn($"[session {session.Id}] Rune_UseRecastSkill(34) guid={guid} 请求放弃新词条，"
-                   + "但本服 33 已直接落地、旧词条无备份通道（原厂暂存字段未取证）⇒ 保持现状");
-        }
-
-        // ★ 一律回包：不回会让 objUp_HaveClick 永久锁死（见方法注释）
-        _ctx.LuaCalls.CallClient(session, cmd, new JsonObject());
+        if (removed.Count > 0)
+            GameNotify.PushItemsRemoved(session, removed);
+        if (changed.Count > 0)
+            GameNotify.PushItems(session, changed);
+        GameNotify.PushMoney(session, player, changedMoney);
+        ReplyPreview(session, cmd, guid, preview);
         return Task.CompletedTask;
     }
 
-    /// <summary>
-    /// 按符文星级从 <c>RuneSkillList.txt</c> 权重抽 <see cref="MaxSubSkills"/> 条**不重复**词条。
-    /// </summary>
-    internal List<int> RollSkills(int rarity)
+    private void ReplyPreview(ClientSession session, int cmd, uint guid, RuneRecastPreview preview)
+        => _ctx.LuaCalls.CallClient(session, cmd, new { rune = guid, token = preview.Token, skillIds = preview.SkillIds });
+
+    internal Task OnUseRecast(ClientSession session, int cmd, JsonNode? param)
     {
-        var pool = _runes.Skills.Where(s => s.RuneRarity == rarity).ToList();
+        if (session.Tag is not Player player) return Task.CompletedTask;
+        lock (player)
+        {
+            var body = param as JsonObject;
+            uint guid = ReadUInt(body?["rune"]);
+            var (rune, _, _) = Resolve(player, guid);
+            if (rune?.PendingRuneRecast is not { } preview
+                || body?["token"] is not JsonValue token || !token.TryGetValue<string>(out var value) || value != preview.Token
+                || body["usenew"] is not JsonValue choice || !choice.TryGetValue<bool>(out bool useNew))
+            {
+                Fail(session, cmd, ErrGeneric);
+                return Task.CompletedTask;
+            }
+
+            if (!SaveRuneChange(player, () =>
+            {
+                if (useNew)
+                    rune.Skills = preview.SkillIds.Select(id => new ItemSkill
+                        { SkillId = (uint)id, SkillLevel = 1, SkillType = RuneSkillType }).ToList();
+                rune.PendingRuneRecast = null;
+            }))
+            {
+                Fail(session, cmd, ErrGeneric);
+                return Task.CompletedTask;
+            }
+
+            if (useNew) GameNotify.PushItem(session, rune);
+            _ctx.LuaCalls.CallClient(session, cmd, new { rune = guid, token = preview.Token });
+        }
+        return Task.CompletedTask;
+    }
+
+    private bool SaveRuneChange(Player player, Action change)
+    {
+        using var mutation = new ActivityMutation(player);
+        try
+        {
+            change();
+            _ctx.Store.SaveRequired(player);
+            mutation.Commit();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"模块数据保存失败：{ex.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// 按模块星级从 <c>RuneSkillList.txt</c> 加权抽取词条。
+    /// </summary>
+    private List<int> RollSkills(int rarity, int count, bool allowDuplicates = false, IReadOnlySet<uint>? excluded = null)
+    {
+        var pool = _runes.Skills.Where(s => s.RuneRarity == rarity
+            && (excluded is null || !excluded.Contains((uint)s.Id))).ToList();
         var result = new List<int>();
 
-        while (result.Count < MaxSubSkills && pool.Count > 0)
+        while (result.Count < count && pool.Count > 0)
         {
             int total = pool.Sum(s => Math.Max(0, s.Rate));
             RuneSkillRow? hit = null;
@@ -522,10 +499,49 @@ public sealed class RuneFeature : IGameFeature
             }
 
             result.Add(hit.Id);
-            pool.Remove(hit);        // ★ 不重复
+            if (!allowDuplicates)
+                pool.Remove(hit);
         }
 
         return result;
+    }
+
+    internal List<ItemSkill>? AddUnlockedSkills(Item rune, RuneRow row, uint level)
+    {
+        // Module UI unlocks one sub-attribute at each of levels 5, 10, and 15.
+        int slots = (int)Math.Min(level / 5, (uint)MaxSubSkills);
+        if (slots == 0) return null;
+
+        var active = rune.Skills.Where(skill => skill.SkillType == RuneSkillType)
+            .Select(skill => skill.SkillId).ToArray();
+        if (active.Length >= slots) return null;
+
+        var additions = RollSkills(row.Rarity, slots - active.Length, excluded: active.ToHashSet());
+        if (additions.Count == 0) return null;
+        return rune.Skills.Concat(additions.Select(id => new ItemSkill
+            { SkillId = (uint)id, SkillLevel = 1, SkillType = RuneSkillType })).ToList();
+    }
+
+    private void RestoreUnlockedSkills(ClientSession _, Player player)
+    {
+        lock (player)
+        {
+            var changes = new List<(Item Rune, List<ItemSkill> Skills)>();
+            foreach (var rune in player.Items)
+            {
+                if (rune.Genre != RuneGenre || rune.EnhanceLevel < 5) continue;
+                var row = _runes.RuneOf((int)rune.Genre, (int)rune.Detail, (int)rune.Particular, (int)rune.Level);
+                if (row is not null && AddUnlockedSkills(rune, row, rune.EnhanceLevel) is { } skills)
+                    changes.Add((rune, skills));
+            }
+
+            // Preparation runs before the initial inventory packet.
+            if (changes.Count == 0) return;
+            SaveRuneChange(player, () =>
+            {
+                foreach (var (rune, skills) in changes) rune.Skills = skills;
+            });
+        }
     }
 
     // ================================================================ 公共
@@ -562,13 +578,12 @@ public sealed class RuneFeature : IGameFeature
 
     /// <summary>
     /// 是否通关某一关。客户端判据 <c>LevelManager:CheckLevelState(5, 12, 1) == 2</c>
-    /// （<c>Rune.lua:179</c>），本服的等价口径是「关卡记录里该关星级 &gt; 0」。
+    /// （<c>Rune.lua:179</c>），普通难度的通关次数必须大于 0。
     /// </summary>
     private static bool HasCleared(Player player, int chapter, int stage)
     {
-        // 关卡 id 的编码与 ChapterHandler 一致：章 * 100 + 关
-        uint mapId = (uint)(chapter * 100 + stage);
-        return player.Levels.TryGetValue(mapId, out int star) && star > 0;
+        uint mapId = MapList.MapId(chapter, stage, 1);
+        return MapList.PassCount(player.GetLevelStar(mapId)) > 0;
     }
 
     /// <summary>按模板扣道具（够不够由调用方先校验）。</summary>

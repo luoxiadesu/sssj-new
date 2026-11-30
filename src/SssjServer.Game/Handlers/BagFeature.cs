@@ -120,12 +120,16 @@ public sealed class BagFeature : IGameFeature
     public const int ErrNoItem = 20009;
 
     private GameFeatureContext _ctx = null!;
+    private int _vigourCap;
 
     public string Name => "背包/仓库（ItemFlushFlag / LockItem / 分解 25,26,32,349）";
 
     public void Install(GameFeatureContext ctx)
     {
         _ctx = ctx;
+        var money = SettingTable.Load(Path.Combine(ctx.Options.SettingDirectory, "MoneyDef.txt"));
+        var vigour = money?.Rows.FirstOrDefault(row => money.Int(row, "ID") == MoneyType.Vigour);
+        if (money is not null && vigour is not null) _vigourCap = money.Int(vigour, "MaxValue");
 
         ctx.MapFunction(FnItemFlushFlag, OnItemFlushFlag);
         ctx.MapFunction(FnLockItem, OnLockItem);
@@ -213,16 +217,27 @@ public sealed class BagFeature : IGameFeature
     /// </summary>
     private Task UseItem(ClientSession session, Player player, uint guid, string uiClass)
     {
+        lock (player)
+            return UseOwnedItem(session, player, guid, uiClass);
+    }
+
+    private Task UseOwnedItem(ClientSession session, Player player, uint guid, string uiClass)
+    {
         var item = player.GetItem(guid);
         if (item is null)
         {
-            Log.Warn($"[session {session.Id}] 使用道具找不到 guid={guid}，回空 UseItemMsg 解遮罩");
-            _ctx.LuaCalls.CallClientFunction(session, FnUseItemMsg, new { Class = uiClass });
+            Log.Warn($"[session {session.Id}] 使用道具找不到 guid={guid}");
+            _ctx.LuaCalls.CallClientFunction(session, FnUseItemMsg, new { Class = uiClass, nError = ErrNoItem });
             return Task.CompletedTask;
         }
 
-        string name = _ctx.ItemTemplates.NameOf(item.Genre, item.Detail, item.Particular, item.Level);
+        var template = _ctx.ItemTemplates.Get(item.Genre, item.Detail, item.Particular, item.Level);
+        // PlayerLogic.tbVigourList identifies the three manual batteries.
+        // They remain inventory items when received. ExtParam2 is their recovery amount.
+        if (item is { Genre: 10, Detail: 1, Particular: 1, Level: >= 1 and <= 3 })
+            return UseBattery(session, player, item, template, uiClass);
 
+        string name = template?.LogName ?? $"({item.Genre},{item.Detail},{item.Particular},{item.Level})";
         if (!_ctx.ItemTemplates.TryGetMoneyId(item.Genre, item.Detail, item.Particular, item.Level, out int moneyId))
         {
             Log.Warn($"[session {session.Id}] 使用道具 {name}(guid={guid}) 未实现：" +
@@ -234,7 +249,6 @@ public sealed class BagFeature : IGameFeature
 
         // 一次用一个（客户端 UI_ItemNormal.lua:721 没有数量参数）
         uint used = 1;
-        var template = _ctx.ItemTemplates.Get(item.Genre, item.Detail, item.Particular, item.Level);
         int perUse = ParsePositive(template?.ExtParam1) ?? 1;   // 每个道具折算多少货币（ExtParam1，缺省 1）
         int gain = perUse * (int)used;
 
@@ -262,6 +276,46 @@ public sealed class BagFeature : IGameFeature
             ? new { Class = uiClass, MoneyIdx = moneyId, MoneyNum = gain }
             : new { Class = uiClass };
         _ctx.LuaCalls.CallClientFunction(session, FnUseItemMsg, payload);
+        return Task.CompletedTask;
+    }
+
+    private Task UseBattery(ClientSession session, Player player, Item item, ItemTemplate? template, string uiClass)
+    {
+        Task Fail(int error, string? message = null)
+        {
+            _ctx.LuaCalls.CallClientFunction(session, FnUseItemMsg,
+                new { Class = uiClass, nError = error, sMsg = message });
+            return Task.CompletedTask;
+        }
+
+        if (item.Count == 0 || template is null) return Fail(ErrNoItem);
+        if (item.LockOn != 0) return Fail(ErrLocked);
+        if (template.IsExpired(item.CreateTime, DateTimeOffset.UtcNow.ToUnixTimeSeconds())) return Fail(ErrNoItem);
+        var gain = ParsePositive(template.ExtParam2);
+        if (gain is null || _vigourCap <= 0) return Fail(ErrNoItem, "电池配置不可用。");
+        long next = (long)player.Vigour + gain.Value;
+        if (next > _vigourCap) return Fail(20073);
+
+        try
+        {
+            using var tx = new ActivityMutation(player);
+            item.Count--;
+            if (item.Count == 0) player.Items.Remove(item);
+            player.SetMoney(MoneyType.Vigour, (int)next);
+            _ctx.Store.SaveRequired(player);
+            tx.Commit();
+        }
+        catch (Exception e)
+        {
+            Log.Warn($"[bag] Battery use was not saved: {e.Message}");
+            return Fail(ErrNoItem, "电池使用结果保存失败，请重试。");
+        }
+
+        GameNotify.PushMoney(session, player, MoneyType.Vigour);
+        if (item.Count == 0) GameNotify.PushItemsRemoved(session, new[] { item });
+        else GameNotify.PushItem(session, item);
+        _ctx.LuaCalls.CallClientFunction(session, FnUseItemMsg,
+            new { Class = uiClass, MoneyIdx = MoneyType.Vigour, MoneyNum = gain.Value, BatteryLevel = item.Level });
         return Task.CompletedTask;
     }
 

@@ -294,6 +294,10 @@ public sealed class GirlTrainFeature : IGameFeature
         _ctx.PledgeTimes.Refresh(player, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         _mood.Refresh(session, player, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 
+        var birthdayTasks = new List<KeyValuePair<uint, int>>();
+        BirthdayProgress.Add(_headTouchMissions, player, 234, 1, birthdayTasks,
+            mission => mission.Id == 4204 && mission.Counts.Skip(1).Any(id => id == girlId));
+        GameNotify.PushTaskValues(session, birthdayTasks);
         Log.Info($"[session {session.Id}] GirlLogic/StartTrain 少女 {girlId} → pos={pos}" +
                  $"（外景 {outdoorId} 类型 {slot.Type}）{seconds}s 后结束（{endAt}）");
         return true;
@@ -416,6 +420,7 @@ public sealed class GirlTrainFeature : IGameFeature
         _ctx.PledgeTimes.Refresh(player, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         _mood.Refresh(session, player, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         var actionAchievements = GirlActionAchievements.Record(_headTouchMissions, player, girlId, row.Id);
+        TwinBirthdayPass.Record(player, 29, 1, actionAchievements);
         PledgeFeature.RecordAction(_pledge, player, (int)girlId, "Training", 1, row.Id);
         ClearTrain(session, player, girlId);
         _ctx.PledgeTimes.Refresh(player, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
@@ -442,13 +447,13 @@ public sealed class GirlTrainFeature : IGameFeature
 
     // ================= HeadTouched =================
 
-    // GirlConfig.MaxTouchHeadCount=5, TouchHeadTime=3600;
+    // GirlConfig.MaxTouchHeadCount=5, TouchHeadTime=5;
     // GirlCommon reads remaining uses/time from task group 2, ids 101/102.
     internal const int HeadTouchGroup = 2;
     internal const int HeadTouchCount = 101;
     internal const int HeadTouchTime = 102;
     internal const int MaxHeadTouches = 5;
-    internal const int HeadTouchInterval = 3600;
+    internal const int HeadTouchInterval = 5;
 
     /// <summary>Repair missing legacy counters and settle elapsed recharge intervals.</summary>
     internal static bool RefreshHeadTouches(Player player, long now)

@@ -202,18 +202,81 @@ public sealed class BootstrapHttpServer
         }
     }
 
-    /// <summary>
-    /// <c>notice.txt</c> 的最小合法体。字段名与类型来自 <c>NoticeHelper</c> 的四个 DTO
-    /// （<c>Notice</c> / <c>BannerData</c> / <c>NoticeData</c> / <c>SimpleNoticeData</c>），
-    /// 客户端取用接口 <c>GetBanners 0x1812AF0</c> / <c>GetNotices 0x1812B60</c> /
-    /// <c>GetActivity 0x1812BD0</c> / <c>GetNews 0x1812C40</c> /
-    /// <c>GetLoginNotice 0x1812CB0</c> / <c>GetBannerLoopTime 0x1813000</c>；
-    /// lua 侧一次性取全部六项：<c>NoticeCommon.lua:51..60</c> → <c>UI_Notice.lua:202</c>。
-    ///
-    /// 六个数组都允许为空（客户端只是没内容可显示）。<c>startTime</c>/<c>endTime</c> 是
-    /// <c>DateTime</c>，用 Newtonsoft 默认能解的 ISO 8601；这里给一个宽区间让公告恒生效。
-    /// <c>LoginNotice</c> 非空会在登录后弹窗，默认留空免打扰。
-    /// </summary>
+    private const string NoticeTitle = "更新公告";
+    private const string NoticeCredit = "制作人：SteveS，勿擅自转发";
+    private static readonly (string Date, string[] Changes)[] UpdateHistory =
+    [
+        ("2026-11-30",
+        [
+            "「出击 → 往期活动」新增第 1～15 期回放。可重温剧情、挑战关卡并完成活动任务。",
+            "游戏内悬浮按钮新增「护肝」。支持往期活动免体力、部分普通 ACT 重刷活动币倍率和一键领取往期任务奖励。",
+            "「悬赏锻炼」的 12 类材料关、共 72 个难度新增「扫荡」。已解锁的难度可直接扫荡，首次扫荡算通关。",
+        ]),
+        ("2026-11-29",
+        [
+            "「出击 → 往期活动」新增「同胡客栈」「竞斗圆舞」「第三条仪规」「马戏团童话」，可重温剧情并继续挑战。",
+        ]),
+        ("2026-11-28",
+        [
+            "修复「佣兵赌注」终关后的界面和整轮结算。本周已全通但尚未结算的存档可重新进入活动补结算。",
+        ]),
+        ("2026-11-15",
+        [
+            "修复正常模式创建新档后可能无法再次进入的问题。旧版存档（_）可以从启动页的「存档管理」直接进入，原角色、昵称和进度会保留。",
+            "修复新档首次抽卡引导偶尔消失的问题，补齐初始艾琳。通关主线 1-5 后可收到艾琳的终端消息，继续好感剧情。",
+            "修复武器未达到当前等级上限时无法突破的问题。材料和晶币足够即可按原规则突破，提升等级上限及适用的固定技能。",
+            "手机版 GM 面板恢复原图标入口，按七个分类提供 101 项简体中文单机操作。",
+            "新增指定编队技能提升、武器等级与技能调整、零件词条查询与自定义，以及双词条覆写开关。",
+            "补齐道具、活动、咖啡馆和宠物操作，可批量领取指定活动成就奖励、刷新咖啡馆随机事件，并向当前存档发送带普通道具附件的测试邮件。",
+            "合入 ARM64 版 Unity 内存分配器兼容补丁。16 KB 内存页设备在启动页出现前退出的问题仍待解决。",
+        ]),
+        ("2026-11-14",
+        [
+            "重做「GM 修改」面板。资源、角色与装备、主线、咖啡馆分为四栏。点选功能可查看用途，修改前会请你确认，保存后会显示结果。",
+            "修复「电子世界大冒险」ACT 关卡漏发固定代币的问题。首次和重复通关都会按关卡配置发放技能代币、商店代币。",
+            "修复卡萝和唯的绮想誓约卡在第一章的问题。看完当前章节会保存进度，回看其他章节不会改变进度。",
+            "打开绮想誓约时会定位到当前阶段，卡面碎片按实际任务进度显示解锁状态。",
+            "手机版断网后也可以进入游戏。",
+            "修复制作咖啡后出现黑屏的问题，制作完成会自动返回咖啡馆。",
+            "在晶币商店的「军需换购」可免费领取紫色和金色武器零件自选箱，商店刷新后会补货。",
+            "「暗影尖兵」第一期常驻开放。通关主线困难 8-12 后解锁，可挑战三档难度。",
+            "修复电池无法使用的问题。可在仓库或电量补充界面使用，三种电池分别恢复 10、30、60 点电量。",
+        ]),
+        ("2026-11-12",
+        [
+            "手机版恢复晶币和体力购买。",
+            "模块校准可以抽到相同词条，确认采用后会保留每个槽位的结果。",
+            "修复更换头像框后，一刷新就切回旧头像框的问题。",
+            "修复「电子世界大冒险」领奖、战败结算、技能升级和退出返电时的存档问题。",
+            "修复部分设备在选择游玩方式后，显示「准备完成」时退出的问题。",
+        ]),
+        ("2026-11-11",
+        [
+            "个人资料可免费领取 77 项装扮。十面妆造可免费领取 27 套服装。",
+            "咖啡馆家具商店可免费补齐 21 套主题家具，已有家具也算在内。",
+            "百科可免费解锁 467 段旧活动剧情。已获得的武器、插画、Live2D 和音乐会补进图鉴。",
+            "修复「电子世界大冒险」进不了关的问题。通关困难 10-12 后可开启第 16 章挑战。",
+            "修复角色同调进度、库存「开启十个」和十面妆造购买问题。",
+            "修复活跃点数无法获得的问题。每日可在北京时间 11:00–14:00、18:00–20:00 各领 30 电量。",
+            "手机启动页新增免责声明，可打开作者原帖。",
+        ]),
+        ("2026-11-10",
+        [
+            "手机启动页可重新加载资源包，保留现有存档。修复部分下载目录中的资源包选中后无法导入的问题。",
+            "新资源包替换了部分卡面和 Live2D 图片，画面更清晰。",
+            "修复手机新手教程卡在制作咖啡的问题。部分背景、主城主题和表情可在常驻商店购买。",
+        ]),
+        ("2026-11-09",
+        [
+            "修复部分角色卡卡在 60 级和模块校准提示材料不足的问题。",
+            "进过一次咖啡馆后，离店期间也会继续售卖已备好的咖啡，回店时结算。",
+            "修复咖啡馆升级扣费、宠物任务和图鉴领奖，补齐员工技能的收益加成。",
+        ]),
+        ("2026-11-08", ["电脑版修复晶币和体力无法购买的问题。"]),
+        ("2026-10-29", ["摸头次数调整为每 5 秒恢复 1 次，达到次数上限后停止恢复。"]),
+    ];
+
+    /// <summary><c>notice.txt</c> 使用原 NoticeHelper 字段，登录公告列表留空。</summary>
     private static JsonObject Notice()
     {
         JsonObject Item(int id, string title, string content) => new()
@@ -221,7 +284,7 @@ public sealed class BootstrapHttpServer
             ["ID"] = id,
             ["forceShow"] = 0,
             ["priority"] = id,
-            ["date"] = DateTime.UtcNow.ToString("yyyy-MM-dd"),
+            ["date"] = UpdateHistory[0].Date,
             ["title"] = title,
             ["content"] = content,
             ["startTime"] = "2000-01-01T00:00:00",
@@ -232,39 +295,49 @@ public sealed class BootstrapHttpServer
         {
             ["bannerLoopTime"] = 5,
             ["banners"] = new JsonArray(),
-            ["notices"] = new JsonArray(
-                Item(1, "本地服务端",
-                     "制作人：SteveS，勿擅自转发\n\n这是 sssj-new 本地服务端下发的公告。\n登录 / 关卡 / 背包 / 签到等功能已可用。")),
+            ["notices"] = new JsonArray(Item(1, NoticeTitle, NoticeCredit + "\n\n" +
+                string.Join("\n\n", UpdateHistory.Select(update => update.Date + "\n" +
+                    string.Join("\n", update.Changes.Select(change => "• " + change)))))),
             ["activity"] = new JsonArray(),
             ["news"] = new JsonArray(),
             ["LoginNotice"] = new JsonArray(),
         };
     }
 
-    /// <summary>主界面公告网页（UniWebView 只负责展示，内容随意）。</summary>
-    private static string NoticeHtml() => """
+    /// <summary>主界面公告网页。</summary>
+    private static string NoticeHtml()
+    {
+        var sections = new StringBuilder();
+        foreach (var (date, changes) in UpdateHistory)
+        {
+            sections.Append("<section><h2>").Append(WebUtility.HtmlEncode(date)).Append("</h2><ul>");
+            foreach (string change in changes)
+                sections.Append("<li>").Append(WebUtility.HtmlEncode(change)).Append("</li>");
+            sections.Append("</ul></section>");
+        }
+
+        return $$"""
         <!DOCTYPE html>
         <html lang="zh-CN"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>公告</title>
+        <title>{{NoticeTitle}}</title>
         <style>
-          body{margin:0;padding:24px;background:#f4f6f9;color:#2b3038;
-               font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;line-height:1.8}
-          h1{font-size:22px;margin:0 0 16px;color:#1a7fd4}
-          h2{font-size:17px;margin:20px 0 8px}
-          code{background:#e6ebf2;padding:1px 5px;border-radius:3px;font-size:13px}
-          .tip{color:#7a8494;font-size:13px;margin-top:24px}
+          body{margin:0;background:#f4f6f9;color:#2b3038;
+               font:16px/1.65 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
+          main{max-width:48rem;margin:0 auto;padding:16px}
+          h1{font-size:22px;margin:0 0 12px;color:#17649e}
+          section{padding:12px 16px;margin-bottom:10px;background:#fff;border-radius:8px}
+          h2{font-size:17px;margin:0 0 6px}
+          ul{margin:0;padding-left:1.25em}
+          li+li{margin-top:4px}
+          footer{font-size:13px;color:#606a79;margin-top:12px}
         </style></head><body>
-        <h1>sssj-new 本地服务端</h1>
-        <p><strong>制作人：SteveS，勿擅自转发</strong></p>
-        <p>这是本地服务端提供的公告页（<code>GET /notice.html</code>）。</p>
-        <h2>已可用</h2>
-        <p>登录 · 主线关卡与结算 · 编队 · 背包与分解 · 每日签到 · 任务成就领奖 · 咖啡馆数据 · 手机短信</p>
-        <h2>开发中</h2>
-        <p>商店 · 抽卡 · 邮件 · 武器与零件 · 少女养成</p>
-        <p class="tip">数据源见 <code>server/src/SssjServer.Core/BootstrapHttpServer.cs</code>。</p>
+        <main><h1>{{NoticeTitle}}</h1>
+        {{sections}}
+        <footer>{{NoticeCredit}}</footer></main>
         </body></html>
         """;
+    }
 
     /// <summary>
     /// <c>POST /checkupdate</c> 的应答。

@@ -81,6 +81,7 @@ public sealed class ChapterHandler
     private readonly PlayerStore _store;
     private readonly LuaCallRouter _luaCalls;
     private readonly ChapterTable _chapters;
+    private readonly ChapterStarAwards _starAwards;
     private readonly bool _spendVigour;
     private readonly RewardService _rewards;
     private readonly ChapterRandomAwardTable _randomAwards;
@@ -103,7 +104,7 @@ public sealed class ChapterHandler
     public ChapterHandler(PlayerStore store, LuaCallRouter luaCalls, ChapterTable chapters, bool spendVigour,
                           RewardService? rewards = null,
                           ChapterRandomAwardTable? randomAwards = null,
-                          bool grantRandomAward = false, CafeTable? cafe = null, GirlLoveTable? girlLove = null, PlayerExpTable? playerExp = null, CardTable? cards = null, CharacterCardTable? cardTemplates = null, MissionTable? missions = null, PledgeTable? pledge = null)
+                          bool grantRandomAward = false, CafeTable? cafe = null, GirlLoveTable? girlLove = null, PlayerExpTable? playerExp = null, CardTable? cards = null, CharacterCardTable? cardTemplates = null, MissionTable? missions = null, PledgeTable? pledge = null, string? settingDirectory = null)
     {
         _missions = missions ?? MissionTable.Empty;
         _pledge = pledge ?? PledgeTable.Empty;
@@ -115,6 +116,7 @@ public sealed class ChapterHandler
         _store = store;
         _luaCalls = luaCalls;
         _chapters = chapters;
+        _starAwards = new ChapterStarAwards(settingDirectory);
         _spendVigour = spendVigour;
         _rewards = rewards ?? new RewardService(ItemBaseTable.Shared);
         _randomAwards = randomAwards ?? ChapterRandomAwardTable.Shared;
@@ -124,6 +126,8 @@ public sealed class ChapterHandler
     /// <summary>sFunction=="ChapterMsg" 的直接上行（进关 / 章节奖励）。</summary>
     public Task OnScriptCall(ClientSession session, string function, JsonNode? param)
         => Handle(session, param, viaDoSettle: false);
+
+    internal Action<ClientSession, Player>? UpdatePhoneAfterChapterOneFive { get; init; }
 
     /// <summary>LuaCall 252 DoSettle 里包着的 ChapterMsg（通关结算）。</summary>
     public Task OnSettle(ClientSession session, JsonNode? innerParam)
@@ -248,6 +252,12 @@ public sealed class ChapterHandler
         }
         if (!success)
         {
+            using var loss = new ActivityMutation(player);
+            var changes = new List<KeyValuePair<uint, int>>();
+            BirthdayProgress.Add(_missions, player, 24, attempt.SpentVigour, changes);
+            if (changes.Count != 0) _store.SaveRequired(player);
+            loss.Commit();
+            GameNotify.PushTaskValues(session, changes);
             attempt.Settlement = new
             {
                 nError = 0, nState = 1, nStar = player.GetLevelStar(cfg.MapId),
@@ -261,7 +271,9 @@ public sealed class ChapterHandler
         uint mapId = MapList.MapId(chapter, index, diff);
         bool firstClear = MapList.PassCount(player.GetLevelStar(mapId)) == 0;
 
+        using var mutation = new ActivityMutation(player, includeLevels: true);
         int composed = player.RecordLevelPass(mapId, starMask);
+        var starProgress = ChapterStarAwards.Refresh(_chapters, player, chapter, diff);
 
         int masterExp = cfg?.MasterExp ?? 0;
         int cardExp = cfg?.CardExp ?? 0;
@@ -298,10 +310,19 @@ public sealed class ChapterHandler
             }
         }
 
+        if (_store.IsPhone && chapter == 1 && index == 2 && diff == 1)
+            PhoneNewSaveRecovery.AddMissingTicket(player, _rewards, granted);
+
         var combatChanges = ChapterCombatProgress.RecordVictory(_missions, _pledge, player, chapter, index, diff,
             attempt.CardIdentities, attempt.PledgeSteps);
+        BirthdayProgress.Add(_missions, player, 24, attempt.SpentVigour, combatChanges);
+        BirthdayProgress.Add(_missions, player, 103, 1, combatChanges);
+        BirthdayProgress.Add(_missions, player, 122, 1, combatChanges);
+        TwinBirthdayPass.Record(player, 23, ReadInt(param, "breakDown", 0), combatChanges);
         var trainedCards = GrantBattleCardExp(player, attempt.MainCards, cardExp);
-        attempt.Settlement = new
+        var synchronizedCards = CardSynchronization.ApplyVictory(player, _cards, _missions,
+            attempt.CardIdentities, attempt.SpentVigour, combatChanges);
+        var settlement = new
         {
             nError = 0,
             nState = 1,
@@ -313,7 +334,18 @@ public sealed class ChapterHandler
         };
         var coffeeChanges = CafeBizFeature.RefreshCoffeeConditions(_cafe, player);
         var girlStoryChanges = GirlLoveFeature.UnlockStories(_girlLove, player);
-        _store.Save(player);
+        try
+        {
+            _store.SaveRequired(player);
+            mutation.Commit();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[chapter] Failed to save settlement: {ex.Message}");
+            Reply(session, viaDoSettle, new { nError = 1, nState = 1, battleToken = attempt.Token });
+            return Task.CompletedTask;
+        }
+        attempt.Settlement = settlement;
 
         Log.Info($"[session {session.Id}] 通关 {chapter}-{index}(diff{diff}) star={starMask} " +
                  $"→ 位域 0x{composed:X}（通关{MapList.PassCount(composed)}次）" +
@@ -323,6 +355,7 @@ public sealed class ChapterHandler
 
         // 关卡进度增量推送（pf 1034 → Game.Player.OnChapterChange → MapList.ReflashLevelList）
         GameNotify.PushChapter(session, mapId, composed);
+        if (starProgress is { } stars) GameNotify.PushTaskValues(session, new[] { stars });
         if (combatChanges.Count > 0) GameNotify.PushTaskValues(session, combatChanges);
         if (masterExp > 0) GameNotify.PushLevelExp(session, player);
         if (coffeeChanges.Count > 0) GameNotify.PushTaskValues(session, coffeeChanges);
@@ -339,7 +372,10 @@ public sealed class ChapterHandler
 
         // 背包增量：一条 pf 1031 ItemUpdateNtf 带上全部变动实例（客户端
         // Game.EquipManager.OnUpdateItem 逐条 upsert，count 是绝对值 —— 见 GameNotify.PushItems）
-        GameNotify.PushItems(session, granted.ChangedItems.Concat(trainedCards).Distinct().ToList());
+        GameNotify.PushItems(session, granted.ChangedItems.Concat(trainedCards).Concat(synchronizedCards).Distinct().ToList());
+
+        if (chapter == 1 && index == 5 && diff == 1 && PhoneNewSaveRecovery.IsNormal(player))
+            UpdatePhoneAfterChapterOneFive?.Invoke(session, player);
 
         // nStar 必须是**完整位域**：客户端 Chapter.lua:GameEnd 直接
         // CS.Game.MapList.ReflashLevelList(nCurrMapId, tbStar) 整值覆盖本地字典。
@@ -373,7 +409,7 @@ public sealed class ChapterHandler
             if (item is null || item.Particular == CardFeature.PldgeCardParticular) continue;
             var template = _cardTemplates.Get(item.Genre, item.Detail, item.Particular, item.Level);
             if (template is null) continue;
-            int cap = _cards.MaxLevelFor(CardTable.BreakTypeOf(template.WeaponType, template.Rarity), (int)item.BreakLevel);
+            int cap = _cards.MaxLevelFor(template.BreakType, (int)item.BreakLevel);
             int level = (int)item.EnhanceLevel;
             // Do not downgrade legacy cards already above the current break cap.
             if (cap <= 0 || level > cap) continue;
@@ -426,8 +462,48 @@ public sealed class ChapterHandler
                                     int chapter, int diff, bool viaDoSettle)
     {
         int pos = ReadInt(param, "Pos", 0);
-        Log.Info($"[session {session.Id}] 章节奖励领取 chapter={chapter} diff={diff} pos={pos}（暂只回执，不发物品）");
-        Reply(session, viaDoSettle, new { nError = 0, nState = 2, Chapter = chapter, Difficult = diff, Pos = pos });
+        void ReplyAward(int error, int[][]? awards = null) => Reply(session, viaDoSettle,
+            new { nError = error, nState = 2, Chapter = chapter, Difficult = diff, Pos = pos, tbAwards = awards });
+
+        if (_starAwards.Find(chapter, diff, pos) is not { } box)
+        {
+            ReplyAward(1);
+            return Task.CompletedTask;
+        }
+
+        int claimed = 1 << (pos - 1);
+        var starProgress = ChapterStarAwards.Refresh(_chapters, player, chapter, diff);
+        int progress = ChapterStarAwards.Read(player, chapter, diff);
+        int error = (progress & claimed) != 0 ? 20033 : (progress >> 8) < box.Stars ? 20034 : 0;
+        if (error != 0)
+        {
+            if (starProgress is { } stars) GameNotify.PushTaskValues(session, new[] { stars });
+            ReplyAward(error);
+            return Task.CompletedTask;
+        }
+
+        RewardGrantResult rewards;
+        try
+        {
+            using var mutation = new ActivityMutation(player);
+            rewards = _rewards.Grant(player, box.Items, RewardSource.Extra);
+            ChapterStarAwards.Write(player, chapter, diff, progress | claimed);
+            _store.SaveRequired(player);
+            mutation.Commit();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[session {session.Id}] 章节星级奖励保存失败：{ex.Message}");
+            ReplyAward(1);
+            return Task.CompletedTask;
+        }
+
+        GameNotify.PushTaskValues(session, new[]
+        {
+            new KeyValuePair<uint, int>(ChapterStarAwards.TaskKey(chapter, diff), progress | claimed)
+        });
+        GameNotify.PushRewards(session, player, rewards);
+        ReplyAward(0, rewards.ToAwardTuples());
         return Task.CompletedTask;
     }
 

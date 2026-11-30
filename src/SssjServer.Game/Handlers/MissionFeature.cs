@@ -264,6 +264,7 @@ public sealed class MissionFeature : IGameFeature, IGamePulseFeature
 
     private GameFeatureContext _ctx = null!;
     private MissionTable _table = MissionTable.Empty;
+    internal Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
 
     public string Name => "任务/成就(sFunction MissionMgrMsg)";
 
@@ -273,6 +274,7 @@ public sealed class MissionFeature : IGameFeature, IGamePulseFeature
     public void Install(GameFeatureContext ctx)
     {
         _ctx = ctx;
+        ctx.MissionAwards = this;
         // 八张表由 GameModule 统一加载一次（ctx.Missions），本功能与 GmUnlock 共用同一份实例 ——
         // 原先这里自己 Load 一遍，AchievementOther.txt 的 1857 行会被读两次。
         _table = ctx.Missions;
@@ -308,11 +310,32 @@ public sealed class MissionFeature : IGameFeature, IGamePulseFeature
                 changed.Select(c => new KeyValuePair<uint, int>(c.Id, c.Value)));
             Log.Info($"[session {session.Id}] 登录时补齐任务派生进度 {changed.Count} 条");
         });
+        // Calendar/progress is published first; legacy automatic items are then
+        // consumed once and their final point balance is the last notification.
+        ctx.OnPlayerLogin(RepairLegacyActivePoints);
     }
 
     // =================================================================
     //  上行分发
     // =================================================================
+
+    internal void RepairLegacyActivePoints(ClientSession session,Player player)
+    {
+        lock(player)
+        {
+            var stacks=player.Items.Where(i=>i.Genre==15 && i.Detail==9 && i.Particular==1 && i.Level==1 && i.Count>0).ToArray();
+            if(stacks.Length==0)return;
+            using var mutation=new ActivityMutation(player);
+            try
+            {
+                int amount=checked((int)stacks.Sum(i=>(long)i.Count));
+                var granted=_ctx.Rewards.Grant(player,[new[]{15,9,1,1,amount}],RewardSource.Extra);
+                foreach(var item in stacks){item.Count=0;player.Items.Remove(item);granted.NoteItem(item);}
+                _ctx.Store.SaveRequired(player);mutation.Commit();GameNotify.PushRewards(session,player,granted);
+            }
+            catch(Exception e){Log.Warn("Active point migration rolled back: "+e.Message);}
+        }
+    }
 
     /// <summary>
     /// 7 个上行命令的公共入口。<paramref name="nMission"/> 就是回包里要带的那一路编号
@@ -348,6 +371,7 @@ public sealed class MissionFeature : IGameFeature, IGamePulseFeature
         // 再做判定 —— 否则玩家刚通关就领奖会被判「进度不足」。
         SyncAndPush(session, player);
 
+        using var mutation=new ActivityMutation(player);
         var record = ReadRecord(player);
         int error;
         List<int>? idList = null;
@@ -410,10 +434,17 @@ public sealed class MissionFeature : IGameFeature, IGamePulseFeature
             // 但货币/背包必须由服务端真的变，并走 pf 1032/1031 推下去，
             // 否则玩家看到弹窗却什么也没拿到。
             // 顺序：先记账存盘 → pf 1026（已领标记，客户端面板据此变灰）→ pf 1032/1031（数值到位）。
-            var granted = _ctx.Rewards.Grant(player, awards, RewardSource.Extra);
-
-            WriteRecord(player, record);
-            _ctx.Store.Save(player);
+            RewardGrantResult granted;
+            try
+            {
+                granted = _ctx.Rewards.Grant(player, awards, RewardSource.Extra);
+                WriteRecord(player, record);_ctx.Store.SaveRequired(player);mutation.Commit();
+            }
+            catch(Exception ex)
+            {
+                Log.Warn("[mission] reward rolled back: "+ex.Message);
+                _ctx.LuaCalls.CallClientFunction(session,DownFunction,BuildReply(nMission,ErrNotExist,null));return Task.CompletedTask;
+            }
             SyncAndPush(session, player);   // 把新的已领标记推给客户端（pf 1026）
             GameNotify.PushRewards(session, player, granted);
 
@@ -460,6 +491,29 @@ public sealed class MissionFeature : IGameFeature, IGamePulseFeature
         record.Claimed(kind).Add(id);
         awards.AddRange(entry.Rewards);
         return 0;
+    }
+
+    internal string GmClaimNormalAchievements(Player player, GmUnlockReport report, out RewardGrantResult reward)
+    {
+        var record = ReadRecord(player);
+        var awards = new List<int[]>();
+        int claimed = 0;
+        foreach (var entry in _table.Achieve.Values.OrderBy(entry => entry.Id))
+        {
+            int required = entry.RequiredCount(achieveKey: true);
+            if (required is <= 0 or int.MaxValue || entry.Rewards.Count == 0) continue;
+            if (ClaimSimple(player, record, "achieve", entry, entry.Id, achieveKey: true, awards) != 0) continue;
+            int value = ComposeTaskValue(CurrentProgress(player, entry), 1);
+            player.SetTask(entry.Group, entry.Id, value);
+            report.NoteTask(Player.ComposeTaskId(entry.Group, entry.Id), value);
+            claimed++;
+        }
+        reward = _ctx.Rewards.Grant(player, awards, RewardSource.Extra);
+        if (claimed == 0) return "当前没有可领取的普通成就奖励。";
+        if (reward.IsEmpty || player.Money.Values.Any(balance => balance < 0))
+            throw new InvalidDataException("Achievement award could not be granted.");
+        WriteRecord(player, record);
+        return $"已领取 {claimed} 项普通成就奖励。重新打开成就页面可查看。";
     }
 
     /// <summary>
@@ -548,6 +602,17 @@ public sealed class MissionFeature : IGameFeature, IGamePulseFeature
         // These are current-state conditions used by CardRefit, not historical counters.
         if (entry.Group == MissionTable.OtherGroup)
         {
+            if (entry.Id == 4219 && player.GetTask(BirthdayReplayFeature.PuzzleGroup, BirthdayReplayFeature.PuzzleVersion) == 5)
+                return (player.GetTask(BirthdayReplayFeature.PuzzleGroup, BirthdayReplayFeature.PuzzleState) &
+                    BirthdayReplayFeature.PuzzleAward) != 0 ? 1 : 0;
+            if (entry.Id is 4220 or 4221 && entry.Counts is [_, var g, var d, var p, var l])
+                return player.Items.Any(item => item.Count > 0 && item.Genre == g && item.Detail == d &&
+                    item.Particular == p && item.Level == l) ? 1 : 0;
+            if (entry.Id == 4222 && entry.Counts is [_, var pass])
+                return player.GetTask(66, 1) == pass ? 1 : 0;
+            if (entry.Id == 4223 && entry.Counts is [var level, var genre, var detail, var particular, var rarity])
+                return player.Items.Any(item => item.Count > 0 && item.Genre == genre && item.Detail == detail &&
+                    item.Particular == particular && item.Level == rarity && item.EnhanceLevel >= level) ? level : 0;
             // AchieveType 69: [card count, enhance level]; 172: [girl, enhance level, count].
             // Count owned quantities (including locked cards), never rarity Level.
             if (entry.AchieveType is 69 or 172 && entry.Counts.Count >= 2 && entry.Counts[1] > 0)
@@ -563,6 +628,15 @@ public sealed class MissionFeature : IGameFeature, IGamePulseFeature
             if (entry.AchieveType == 1) return Math.Max(0, player.Level);
             if (entry.AchieveType == 135 && entry.Counts.Count >= 2 && entry.Counts[1] > 0)
                 return (int)Math.Min(int.MaxValue, player.GetGirl((uint)entry.Counts[1])?.Level ?? 0u);
+        }
+        if (entry.Group == MissionTable.OtherGroup && entry.AchieveType is 193 or 230)
+        {
+            // The task displays whole percentages. Card SyncRate is stored in 0.001% units.
+            uint rarity = entry.AchieveType == 230 && entry.Counts.Count >= 2 ? (uint)entry.Counts[0] : 0;
+            if (entry.AchieveType == 230 && rarity is 0 or > 4) return 0;
+            return player.Items.Where(card => card.Genre == CardFeature.CardGenre && card.Count > 0 &&
+                                               (rarity == 0 || card.Level == rarity))
+                .Select(card => (int)Math.Min(100u, card.SyncRate / 1000u)).DefaultIfEmpty().Max();
         }
         // AchieveType.txt 60: 在补给中招募角色卡累计数量；普通与已确认新人补给共用此总数。
         if (entry.Group == MissionTable.NormalGroup && entry.AchieveType == 60)
@@ -615,8 +689,9 @@ public sealed class MissionFeature : IGameFeature, IGamePulseFeature
     /// </summary>
     internal List<(uint Id, int Value)> SyncTaskValues(Player player)
     {
+        var calendarChanges=DailyMissionCalendar.Ensure(player,_table,Clock());
         var record = ReadRecord(player);
-        var changed = new List<(uint, int)>();
+        var changed = calendarChanges;
 
         void Apply(int group, int taskId, int value)
         {

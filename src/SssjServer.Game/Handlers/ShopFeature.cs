@@ -183,7 +183,8 @@ public sealed class ShopFeature : IGameFeature
         _ctx = ctx;
         _comfort = new CafeComfortSync(ctx);
         // 自己加载配置表：不往 GameFeatureContext 加属性，避免多 agent 并行时改到公共文件
-        _table = ShopTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory));
+        _table = ShopTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory),
+            includeWeaponPartSupplies: ctx.Options.ServerName == "手机单机");
 
         ctx.MapLuaCall(CmdReqGoodsList, (s, c, p) => OnReqGoodsList(s, p));
         ctx.MapLuaCall(CmdReqRefreshGoodsList, (s, c, p) => OnReqRefreshGoodsList(s, p));
@@ -305,7 +306,13 @@ public sealed class ShopFeature : IGameFeature
     //  cmd 13 Shop_ReqBuyGoods
     // =====================================================================
 
-    private Task OnReqBuyGoods(ClientSession session, JsonNode? param)
+    private Task OnReqBuyGoods(ClientSession session,JsonNode? param)
+    {
+        if(session.Tag is not Player player)return Task.CompletedTask;
+        lock(player)return OnReqBuyGoodsLocked(session,param);
+    }
+
+    private Task OnReqBuyGoodsLocked(ClientSession session, JsonNode? param)
     {
         if (session.Tag is not Player player)
         {
@@ -313,6 +320,7 @@ public sealed class ShopFeature : IGameFeature
             return Task.CompletedTask;
         }
 
+        using var mutation=new ActivityMutation(player);
         int shopId = ReadInt(param?["shopid"], 0);
         int goodsId = ReadInt(param?["goodsid"], 0);
         int buyNum = ReadInt(param?["buynum"], 1);
@@ -328,7 +336,8 @@ public sealed class ShopFeature : IGameFeature
         }
 
         bool comfortChanged = result.Granted.ChangedFurniture.Count > 0 && _comfort.Refresh(session, player);
-        _ctx.Store.Save(player);
+        try{_ctx.Store.SaveRequired(player);mutation.Commit();}
+        catch(Exception ex){Log.Warn("[shop] purchase rolled back: "+ex.Message);Tip(session,TipBadGoodsId);return Task.CompletedTask;}
         PushBuyResult(session, player, result);
         _comfort.Push(session, player, comfortChanged);
 
@@ -443,6 +452,7 @@ public sealed class ShopFeature : IGameFeature
         public int TotalPrice { get; set; }
         public int MoneyId { get; set; }
         public List<int> ChangedMoney { get; } = new();
+        public List<KeyValuePair<uint, int>> ChangedTasks { get; } = new();
         public RewardGrantResult Granted { get; } = new();
         private readonly List<string> _parts = new();
 
@@ -458,6 +468,7 @@ public sealed class ShopFeature : IGameFeature
                     ChangedMoney.Add(id);
             }
             _parts.AddRange(other._parts);
+            ChangedTasks.AddRange(other.ChangedTasks);
             Granted.Absorb(other.Granted);
         }
 
@@ -515,9 +526,7 @@ public sealed class ShopFeature : IGameFeature
         }
 
         // ★ 只能买「当前货架上」的东西：分组商店每期只上架每组 1 件，不然玩家可以买全表
-        var shelf = EnsureShelf(player, shopId, now, out bool rerolled);
-        if (rerolled)
-            _ctx.Store.Save(player);        // 恰好跨了刷新周期：先把新货架落盘，别让下一次请求又抽一份
+        var shelf = EnsureShelf(player, shopId, now, out _);
         var entry = shelf.FirstOrDefault(e => e.GoodsId == goodsId);
         if (entry is null)
         {
@@ -568,6 +577,8 @@ public sealed class ShopFeature : IGameFeature
         int count = goods.GoodsNum * buyNum;
         _ctx.Rewards.Grant(player, new[] { new[] { goods.G, goods.D, goods.P, goods.L, count } },
                            RewardSource.Extra, outcome.Granted);
+        if (goods.MoneyType is MoneyType.FreeDiamond or MoneyType.PayDiamond)
+            BirthdayProgress.Add(_ctx.Missions, player, 149, total, outcome.ChangedTasks);
 
         // ★ 武器(2)/符文(3)/零件(4) 的 skillinfo/weaponinlay/attrlist/ownguid 服务端还不会填，
         //   下发后客户端会「技能清零 / 符文卸下」（docs/05 §0.3）。20005/20006 卖符文，会踩到。
@@ -594,6 +605,7 @@ public sealed class ShopFeature : IGameFeature
         if (outcome.ChangedMoney.Count > 0)
             GameNotify.PushMoney(session, player, outcome.ChangedMoney);
         GameNotify.PushRewards(session, player, outcome.Granted);
+        GameNotify.PushTaskValues(session, outcome.ChangedTasks);
     }
 
     // =====================================================================
@@ -733,6 +745,15 @@ public sealed class ShopFeature : IGameFeature
             state["rb"] = new JsonObject();
             rerolled = true;
             return fresh;
+        }
+        // Existing saves can still hold this period's original shelf.
+        if (shopId == ShopTable.WeaponPartSupplyShopId)
+        {
+            foreach (int goodsId in new[] { ShopTable.PurplePartBoxGoodsId, ShopTable.GoldPartBoxGoodsId })
+            {
+                if (_table.GetGoods(goodsId)?.ShopId == shopId && stored.All(entry => entry.GoodsId != goodsId))
+                    stored.Add(new ShelfEntry(goodsId, null, 100));
+            }
         }
         return stored;
     }

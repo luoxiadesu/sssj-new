@@ -244,28 +244,12 @@ public sealed class PledgeFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        // 激活消耗 = step0 的第一个任务（实测都是 ReduceItem 誓约碎片 ×10）
-        var actTask = _table.ActivateTask(girlId);
-        if (actTask is null || actTask.GirlId != girlId || actTask.StrType != TypeReduceItem
-            || actTask.ReduceGdpl.Count != 4 || actTask.Count < 0) return Task.CompletedTask;
+        if (_table.Step(girlId, 1) is null) return Task.CompletedTask;
         var snapshot = new PledgeMutationSnapshot(player);
-        if (!TryConsume(player, actTask, out var consumed, out string why))
-        {
-            Log.Warn($"[session {session.Id}] Pldge_NewGirl(233) 少女 {girlId} 激活材料不足：{why}，拒绝");
-            return Task.CompletedTask;
-        }
-
         var girl = new PledgeGirlState { GirlId = girlId, Step = 1 };
         ResetTasks(girl);
         state.Girls[girlId] = girl;
         if (!TrySaveState(player, state, snapshot)) return Task.CompletedTask;
-        if (consumed.Count > 0) GameNotify.PushItems(session, consumed);
-
-        Log.Info($"[session {session.Id}] Pldge_NewGirl(233) 激活誓约少女 {girlId}" +
-                 $"（step=1、任务 {girl.Tasks.Count} 条" +
-                 (actTask is not null && actTask.ReduceGdpl.Count >= 4
-                     ? $"、消耗 ({string.Join(",", actTask.ReduceGdpl)})×{actTask.Count}"
-                     : "") + "）");
 
         _ctx.LuaCalls.CallClient(session, cmd, BuildGirl(girl));
         return Task.CompletedTask;
@@ -315,69 +299,20 @@ public sealed class PledgeFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        if (task.Status == TaskStatusDone)
-        {
-            Log.Warn($"[session {session.Id}] Pldge_SetTaskFinish(234) 任务 {taskId} 已完成过 → Err");
-            Fail(session, cmd);
-            return Task.CompletedTask;
-        }
-
         var cfg = _table.Task(taskId);
-        if (cfg is null || cfg.Count < 0 || cfg.GirlId != girlId
+        if (cfg is null || cfg.GirlId != girlId
             || _table.Step(girlId, girl.Step)?.TaskList.Contains(taskId) != true)
         {
             Fail(session, cmd);
             return Task.CompletedTask;
         }
-        if (CurrentOwnedCount(player, cfg) is int owned && owned < cfg.Count)
+        if (task.Status != TaskStatusDone)
         {
-            Fail(session, cmd);
-            return Task.CompletedTask;
+            var snapshot = new PledgeMutationSnapshot(player);
+            task.Count = Math.Max(task.Count, cfg.Count);
+            task.Status = TaskStatusDone;
+            if (!TrySaveState(player, state, snapshot)) { Fail(session, cmd); return Task.CompletedTask; }
         }
-        // Event/time progress must come from server actions, never from this claim request.
-        if (CurrentOwnedCount(player, cfg) is null
-            && cfg.StrType is not (TypeReduceItem or "ReduceMoney") && task.Count < cfg.Count)
-        {
-            Fail(session, cmd);
-            return Task.CompletedTask;
-        }
-        if (cfg.StrType == TypeReduceItem && cfg.ReduceGdpl.Count != 4)
-        {
-            Fail(session, cmd);
-            return Task.CompletedTask;
-        }
-        var snapshot = new PledgeMutationSnapshot(player);
-        var consumed = new List<Item>();
-        int changedMoney = 0;
-        if (cfg.StrType == "ReduceMoney")
-        {
-            if (!int.TryParse(cfg.Para1, out int moneyId) || moneyId <= 0 || player.GetMoney(moneyId) < cfg.Count)
-            {
-                Fail(session, cmd);
-                return Task.CompletedTask;
-            }
-            player.SetMoney(moneyId, player.GetMoney(moneyId) - cfg.Count);
-            changedMoney = moneyId;
-        }
-        if (cfg.StrType == TypeReduceItem)
-        {
-            if (!TryConsume(player, cfg, out consumed, out string why))
-            {
-                Log.Warn($"[session {session.Id}] Pldge_SetTaskFinish(234) 任务 {taskId} 材料不足：{why} → Err");
-                Fail(session, cmd);
-                return Task.CompletedTask;
-            }
-        }
-
-        task.Count = cfg.Count;
-        task.Status = TaskStatusDone;
-        if (!TrySaveState(player, state, snapshot)) { Fail(session, cmd); return Task.CompletedTask; }
-        if (changedMoney > 0) GameNotify.PushMoney(session, player, changedMoney);
-        if (consumed.Count > 0) GameNotify.PushItems(session, consumed);
-
-        int done = girl.Tasks.Count(t => t.Status == TaskStatusDone);
-        Log.Info($"[session {session.Id}] Pldge_SetTaskFinish(234) 少女 {girlId} 任务 {taskId} " +
-                 $"({cfg?.StrType ?? "?"}) 完成 ⇒ 本阶段进度 {done}/{girl.Tasks.Count}");
 
         // ★ 成功回包绝不带 Err
         _ctx.LuaCalls.CallClient(session, cmd, new JsonObject
@@ -421,6 +356,17 @@ public sealed class PledgeFeature : IGameFeature
         {
             Log.Warn($"[session {session.Id}] Pldge_StepUpGirl(235) 少女 {girlId} 未激活，不回包");
             return Task.CompletedTask;
+        }
+
+        if ((param as JsonObject)?.ContainsKey("step") == true)
+        {
+            int requested = ReadInt(param, "step");
+            if (requested >= 1 && requested <= girl.RewardStep)
+            {
+                _ctx.LuaCalls.CallClient(session, cmd, BuildGirl(girl));
+                return Task.CompletedTask;
+            }
+            if (requested != girl.Step) { Fail(session, cmd); return Task.CompletedTask; }
         }
 
         var stepCfg = _table.Step(girlId, girl.Step);
@@ -662,62 +608,22 @@ public sealed class PledgeFeature : IGameFeature
         };
     }
 
-    /// <summary>把少女的任务列表重置成「当前阶段」的那批（全部未完成）。</summary>
     private void ResetTasks(PledgeGirlState girl)
     {
         girl.Tasks.Clear();
-        var cfg = _table.Step(girl.GirlId, girl.Step);
-        if (cfg is null)
-            return;
-        foreach (int tid in cfg.TaskList)
-        {
-            girl.Tasks.Add(new PledgeTaskState
-            {
-                Id = tid,
-                Count = 0,
-                Status = TaskStatusDoing,
-            });
-        }
+        foreach (var task in CompletedTasks(_table, girl.GirlId, girl.Step))
+            girl.Tasks.Add(task);
     }
 
-    /// <summary>
-    /// 扣除 <c>ReduceItem</c> 任务要求的材料。成功 true；不足 false 并给出原因。
-    /// ★ 扣完要推 <b>pf 1031</b>（不是 1104）让背包界面刷新（AGENTS.md §5）。
-    /// </summary>
-    private static bool TryConsume(Player player, PledgeTaskRow cfg, out List<Item> touched, out string why)
+    internal static IEnumerable<PledgeTaskState> CompletedTasks(PledgeTable table, int girlId, int step)
     {
-        touched = new List<Item>();
-        why = "";
-        var g = cfg.ReduceGdpl;
-        if (g.Count != 4 || g.Any(v => v <= 0)) { why = "消耗配置非法"; return false; }
-        uint gg = (uint)g[0], dd = (uint)g[1], pp = (uint)g[2], ll = (uint)g[3];
-        if (cfg.Count < 0) { why = "消耗配置为负数"; return false; }
-        int need = cfg.Count;
-        if (need == 0) return true;
-
-        long have = player.Items
-            .Where(i => i.Genre == gg && i.Detail == dd && i.Particular == pp && i.Level == ll)
-            .Sum(i => (long)i.Count);
-        if (have < need)
+        if (table.Step(girlId, step) is not { } stage) yield break;
+        foreach (int id in stage.TaskList.Distinct())
         {
-            why = $"({gg},{dd},{pp},{ll}) 需要 {need}、持有 {have}";
-            return false;
+            if (table.Task(id) is not { } task || task.GirlId != girlId)
+                throw new InvalidDataException($"誓约任务 {id} 的归属无效");
+            yield return new PledgeTaskState { Id = id, Count = Math.Max(0, task.Count), Status = TaskStatusDone };
         }
-
-        int left = need;
-        foreach (var it in player.Items
-                     .Where(i => i.Genre == gg && i.Detail == dd && i.Particular == pp && i.Level == ll)
-                     .ToList())
-        {
-            if (left <= 0)
-                break;
-            int take = (int)Math.Min(left, (long)it.Count);
-            it.Count -= (uint)take;
-            left -= take;
-            touched.Add(it);
-        }
-
-        return true;
     }
 
     private static int ReadInt(JsonNode? param, string key)

@@ -18,17 +18,20 @@ public sealed class PlayerStore
 {
     private readonly string _dir;
     private readonly object _fileLock = new();
+    private readonly bool _phone;
 
     public PlayerStore(ServerOptions options)
     {
         _dir = Path.GetFullPath(options.DataDirectory);
         ServerZone = options.Sid;
+        _phone = options.ServerName == "手机单机";
     }
 
     /// <summary>本服区号（存档里新号写入，Ntf 下发用）。</summary>
     public int ServerZone { get; }
 
     public string DirectoryPath => _dir;
+    internal bool IsPhone => _phone;
 
     /// <summary>加载账号存档；不存在或损坏返回 null（并 WARN）。</summary>
     public Player? Load(string account)
@@ -44,6 +47,8 @@ public sealed class PlayerStore
                 json, PlayerStore.JsonOptions);
             if (dto is null)
                 throw new InvalidDataException("JSON 反序列化为 null");
+            if (_phone && account == "_" && dto.Account == "")
+                dto.Account = "_";
             return dto.ToPlayer();
         }
         catch (Exception e)
@@ -52,6 +57,12 @@ public sealed class PlayerStore
             return null;
         }
     }
+
+    internal string ResolvePhoneAccount(string account)
+        => _phone && string.IsNullOrEmpty(account) && File.Exists(PathFor("_")) ? "_" : account;
+
+    internal bool CanUsePhoneAccount(string account)
+        => !_phone || !string.IsNullOrWhiteSpace(account) && (account != "_" || Load("_")?.Account == "_");
 
     /// <summary>保存账号存档（目录按需创建，原子写）。</summary>
     public void Save(Player player)
@@ -283,6 +294,7 @@ public sealed class PlayerStore
         // ★ 必须持久化：客户端每次收 pf 1031/1104 都先 Clear 再从这些字段填回，
         //   服务端重登后读不回来 = 「玩家的符文/技能/零件属性被清空」。
         public List<ItemSkillDto>? Skills { get; set; }
+        public RuneRecastPreview? PendingRuneRecast { get; set; }
         public WeaponInlayDto? Inlay { get; set; }
         public List<ItemAttrDto>? Attrs { get; set; }
         public uint OwnGuid { get; set; }
@@ -305,6 +317,7 @@ public sealed class PlayerStore
             RefitNum = it.RefitNum,
             // 空集合一律存 null：否则会给近 2000 件普通道具每件都写一个 "Skills": []
             Skills = it.Skills.Count > 0 ? it.Skills.Select(ItemSkillDto.From).ToList() : null,
+            PendingRuneRecast = it.PendingRuneRecast,
             Inlay = it.Inlay is { } inlay && !inlay.IsEmpty ? WeaponInlayDto.From(inlay) : null,
             Attrs = it.Attrs.Count > 0 ? it.Attrs.Select(ItemAttrDto.From).ToList() : null,
             OwnGuid = it.OwnGuid,
@@ -329,6 +342,7 @@ public sealed class PlayerStore
                 SyncRate = SyncRate,
                 RefitNum = RefitNum,
                 OwnGuid = OwnGuid,
+                PendingRuneRecast = PendingRuneRecast,
                 Inlay = Inlay?.ToInlay(),
             };
             if (Skills is not null)

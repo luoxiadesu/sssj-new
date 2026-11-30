@@ -94,7 +94,7 @@ namespace SssjServer.Game.Handlers;
 /// ★ 不能另起一个键：`CafeFeature.WriteState` 每次进店会整体覆写 `["cafe"]`，
 /// 数据必须落在它管理的那个对象里才不会被冲掉。
 /// </summary>
-public sealed class CafeBizFeature : IGameFeature
+public sealed partial class CafeBizFeature : IGameFeature, IGamePulseFeature
 {
     /// <summary>LuaCall.Cafe_SetWaiterList = 113（`LuaCall.lua:113`「设置服务生」）。</summary>
     public const int SetWaiterListCmd = 113;
@@ -242,6 +242,7 @@ public sealed class CafeBizFeature : IGameFeature
     private GirlMoodRecovery _mood = null!;
     private CafeTable _cafe = CafeTable.Empty;
     private HouseTable _house = HouseTable.Empty;
+    private SettingTable? _comfort;
 
     public string Name => "咖啡馆经营（LuaCall 113 排班 / 114 座位 / 115 顾客 / 119 咖啡）";
 
@@ -251,9 +252,11 @@ public sealed class CafeBizFeature : IGameFeature
         _mood = new GirlMoodRecovery(Path.GetFullPath(ctx.Options.SettingDirectory));
         _cafe = CafeTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory));
         _house = HouseTable.Load(Path.GetFullPath(ctx.Options.SettingDirectory));
+        _comfort = SettingTable.Load(Path.Combine(Path.GetFullPath(ctx.Options.SettingDirectory), "ComfortEff.txt"));
+        LoadStaffSkills(Path.GetFullPath(ctx.Options.SettingDirectory));
 
-        ctx.OnPlayerPrepare((session, player) => RefreshCoffeeConditions(player));
-        ctx.BeforeCafeDownload += SettleElapsedSeats;
+        ctx.OnPlayerPrepare((session, player) => PrepareInitialCoffee(player));
+        ctx.BeforeCafeDownload += ReconcileBusiness;
         ctx.MapLuaCall(SetWaiterListCmd, OnSetWaiterList);
         ctx.MapLuaCall(UpdateSeatListCmd, OnUpdateSeatList);
         ctx.MapLuaCall(GenCustomerCmd, OnGenCustomer);
@@ -269,6 +272,22 @@ public sealed class CafeBizFeature : IGameFeature
         ctx.MapLuaCall(GetMaxHotRewardCmd, OnGetMaxHotReward);
         ctx.MapLuaCall(GetBirthdayRewardCmd, OnGetBirthdayReward);
         ctx.MapLuaCall(GetMaxExpRewardCmd, OnGetMaxExpReward);
+    }
+
+    internal void PrepareInitialCoffee(Player player)
+    {
+        lock(player)
+        {
+            using var mutation=new ActivityMutation(player);
+            bool changed=RefreshCoffeeConditions(player).Count>0;
+            foreach(var row in _cafe.Coffees.Values.Where(c=>c.InitiallyLearned))
+            {
+                int before=player.GetTask(CoffeeTaskGroup,row.Id),after=before|(1<<CoffeeLearnedBit);
+                if(before!=after){player.SetTask(CoffeeTaskGroup,row.Id,after);changed=true;}
+            }
+            if(CafeDailySales.TryPlan(player,_cafe.Guests.Keys,CafeFeature.CafeDayIndex(DateTimeOffset.FromUnixTimeSeconds(Clock())),null,[0,0,0],out var sales)&&CafeDailySales.Apply(player,sales))changed=true;
+            if(changed)_ctx.Store.SaveRequired(player);mutation.Commit();
+        }
     }
 
     internal List<KeyValuePair<uint, int>> RefreshCoffeeConditions(Player player)
@@ -309,19 +328,20 @@ public sealed class CafeBizFeature : IGameFeature
         extraEarn[slot] = (int)Math.Min(Math.Max(0, extraEarn[slot]), remaining);
     }
 
-    private void SettleElapsedSeats(ClientSession session, Player player)
+    private bool SettleElapsedSeats(ClientSession session, Player player)
     {
-        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        long now = DateTimeOffset.FromUnixTimeSeconds(Clock()).ToUnixTimeSeconds();
         var state = CafeFeature.ReadState(player, _cafe);
         var content = CafeFeature.ReadContent(player, state, _cafe,
-            CafeFeature.CafeDayIndex(DateTimeOffset.UtcNow), session.Id);
+            CafeFeature.CafeDayIndex(DateTimeOffset.FromUnixTimeSeconds(Clock())), session.Id);
         foreach (var seat in content.Seats)
         {
             if (seat.CustomerIdx is not int idx || seat.StartTime <= 0 || seat.StartTime > now ||
                 !_cafe.Coffees.TryGetValue(seat.CoffeeType, out var coffee) || coffee.Time <= 0 ||
                 now - seat.StartTime < coffee.Time) continue;
-            SettleDrink(session, DrinkOffCoffeeCmd, new JsonObject { ["customeridx"] = idx }, false);
+            if (!SettleDrink(session, DrinkOffCoffeeCmd, new JsonObject { ["customeridx"] = idx }, false)) return false;
         }
+        return true;
     }
 
     // ================= 115 生成排队顾客 =================
@@ -338,7 +358,7 @@ public sealed class CafeBizFeature : IGameFeature
             return Task.CompletedTask;
 
         var state = CafeFeature.ReadState(player, _cafe);
-        var utcNow = DateTimeOffset.UtcNow;
+        var utcNow = DateTimeOffset.FromUnixTimeSeconds(Clock());
         var content = CafeFeature.ReadContent(player, state, _cafe,
                                              CafeFeature.CafeDayIndex(utcNow), session.Id);
 
@@ -436,7 +456,7 @@ public sealed class CafeBizFeature : IGameFeature
     private void WriteMoodState(ClientSession session, Player player, CafeFeature.CafeState state,
         CafeFeature.CafeContent? content = null, bool notify = true)
     {
-        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        long now = DateTimeOffset.FromUnixTimeSeconds(Clock()).ToUnixTimeSeconds();
         _ctx.PledgeTimes.Refresh(player, now);
         _mood.Refresh(session, player, now, notify);
         CafeFeature.WriteState(player, state, content);
@@ -458,7 +478,7 @@ public sealed class CafeBizFeature : IGameFeature
             return Task.CompletedTask;
 
         var state = CafeFeature.ReadState(player, _cafe);
-        var utcNow = DateTimeOffset.UtcNow;
+        var utcNow = DateTimeOffset.FromUnixTimeSeconds(Clock());
         var content = CafeFeature.ReadContent(player, state, _cafe,
                                              CafeFeature.CafeDayIndex(utcNow), session.Id);
 
@@ -522,10 +542,10 @@ public sealed class CafeBizFeature : IGameFeature
             void ReplyCurrent()
             {
                 var state = CafeFeature.ReadState(player, _cafe);
-                var content = CafeFeature.ReadContent(player, state, _cafe, CafeFeature.CafeDayIndex(DateTimeOffset.UtcNow));
+                var content = CafeFeature.ReadContent(player, state, _cafe, CafeFeature.CafeDayIndex(DateTimeOffset.FromUnixTimeSeconds(Clock())));
                 _ctx.LuaCalls.CallClient(session, cmd, CafeFeature.BuildRoomGirlsList(content.AreaGirls));
             }
-            try { _ctx.PledgeTimes.SaveRefresh(_ctx.Store, player, DateTimeOffset.UtcNow.ToUnixTimeSeconds()); }
+            try { _ctx.PledgeTimes.SaveRefresh(_ctx.Store, player, DateTimeOffset.FromUnixTimeSeconds(Clock()).ToUnixTimeSeconds()); }
             catch (Exception) { ReplyCurrent(); return Task.CompletedTask; }
             var before = new ChallengeMutationSnapshot(player);
             try { return SetWaiterListLocked(session, cmd, param); }
@@ -548,7 +568,7 @@ public sealed class CafeBizFeature : IGameFeature
         var oldClocks = player.Tasks.Where(p => p.Key >> 16 == 41).ToDictionary(p => p.Key, p => p.Value);
 
         var state = CafeFeature.ReadState(player, _cafe);
-        var utcNow = DateTimeOffset.UtcNow;
+        var utcNow = DateTimeOffset.FromUnixTimeSeconds(Clock());
         var content = CafeFeature.ReadContent(player, state, _cafe,
                                              CafeFeature.CafeDayIndex(utcNow), session.Id);
 
@@ -625,7 +645,7 @@ public sealed class CafeBizFeature : IGameFeature
             return Task.CompletedTask;
 
         var state = CafeFeature.ReadState(player, _cafe);
-        var utcNow = DateTimeOffset.UtcNow;
+        var utcNow = DateTimeOffset.FromUnixTimeSeconds(Clock());
         var content = CafeFeature.ReadContent(player, state, _cafe,
                                              CafeFeature.CafeDayIndex(utcNow), session.Id);
 
@@ -657,7 +677,7 @@ public sealed class CafeBizFeature : IGameFeature
         if (maxCups <= 0 || existing + count > maxCups)
             return Fail(session, cmd, 20062);
         long cost = (long)_cafe.Coffees[type].Cost * count;
-        if (existing + count > int.MaxValue || cost < 0 || cost > player.GetMoney(GoldMoneyId))
+        if (existing + count > int.MaxValue || cost < 0 || cost > int.MaxValue || cost > ShopFeature.PoolOf(GoldMoneyId).Sum(id => (long)Math.Max(0, player.GetMoney(id))))
             return Fail(session, cmd, 20012);
         if (at >= 0)
             coffees[at] = new CafeFeature.CafeCoffee(type, coffees[at].Count + count);
@@ -672,10 +692,22 @@ public sealed class CafeBizFeature : IGameFeature
         }
 
         var next = CloneWith(content, coffees: coffees);
-        player.AddMoney(GoldMoneyId, -(int)cost);
-        WriteMoodState(session, player, state, next);
-        _ctx.Store.Save(player);
-        GameNotify.PushMoney(session, player, GoldMoneyId);
+        var changedMoney = new List<int>();
+        var birthdayTasks = new List<KeyValuePair<uint, int>>();
+        if (!SaveCoffeeChange(session, player, () =>
+        {
+            int left = (int)cost;
+            foreach (int moneyId in ShopFeature.PoolOf(GoldMoneyId))
+            {
+                int take = Math.Min(left, Math.Max(0, player.GetMoney(moneyId)));
+                if (take > 0) { player.AddMoney(moneyId, -take); changedMoney.Add(moneyId); left -= take; }
+            }
+            if (left != 0) throw new InvalidOperationException("咖啡制作余额不足");
+            WriteMoodState(session, player, state, next, notify: false);
+            BirthdayProgress.Add(_ctx.Missions, player, 182, 1, birthdayTasks);
+        })) return Fail(session, cmd, 1);
+        GameNotify.PushMoney(session, player, changedMoney);
+        GameNotify.PushTaskValues(session, birthdayTasks);
 
         // ★ 成功：只发 coffeelist，不带 nError
         var list = new JsonArray();
@@ -710,7 +742,7 @@ public sealed class CafeBizFeature : IGameFeature
             return Task.CompletedTask;
 
         var state = CafeFeature.ReadState(player, _cafe);
-        var utcNow = DateTimeOffset.UtcNow;
+        var utcNow = DateTimeOffset.FromUnixTimeSeconds(Clock());
         var content = CafeFeature.ReadContent(player, state, _cafe,
                                              CafeFeature.CafeDayIndex(utcNow), session.Id);
 
@@ -735,8 +767,8 @@ public sealed class CafeBizFeature : IGameFeature
         coffees.RemoveAt(at);
 
         var next = CloneWith(content, coffees: coffees);
-        WriteMoodState(session, player, state, next);
-        _ctx.Store.Save(player);
+        if (!SaveCoffeeChange(session, player, () =>
+            WriteMoodState(session, player, state, next, notify: false))) return Fail(session, cmd, 1);
 
         // ★ 成功：回**清除之后**的完整橱窗，不带 nError
         var list = new JsonArray();
@@ -859,32 +891,30 @@ public sealed class CafeBizFeature : IGameFeature
             return Fail(session, cmd, ErrNotEnoughHot);
         }
 
-        // ⑤ 金币（CafeLogic.lua:471）
-        int gold = player.GetMoney(GoldMoneyId);
-        if (gold < row.NeedGold)
+        long gold = ShopFeature.PoolOf(GoldMoneyId).Sum(id => (long)Math.Max(0, player.GetMoney(id)));
+        if (row.NeedGold < 0 || gold < row.NeedGold) return Fail(session, cmd, ErrNotEnoughGold);
+        var changedMoney = new List<int>();
+        var upgraded = state;
+        if (!SaveCoffeeChange(session, player, () =>
         {
-            Log.Info($"[session {session.Id}] 咖啡馆升级被拒：金币 {gold} < 需求 {row.NeedGold}");
-            return Fail(session, cmd, ErrNotEnoughGold);
-        }
-
-        // ---- 通过：扣钱、写等级 ----
-        if (row.NeedGold > 0)
-            player.AddMoney(GoldMoneyId, -row.NeedGold);
-        var inventory = HouseFeature.ReadOrCreate(player, _house, session.Id);
-        var upgraded = state with
-        {
-            Level = next,
-            Comfort = HouseComfort.Calculate(_house, inventory, next, _cafe.MaxComfort)
-        };
-        WriteMoodState(session, player, upgraded);
-        _ctx.Store.Save(player);
+            int left = row.NeedGold;
+            foreach (int moneyId in ShopFeature.PoolOf(GoldMoneyId))
+            {
+                int take = Math.Min(left, Math.Max(0, player.GetMoney(moneyId)));
+                if (take > 0) { player.AddMoney(moneyId, -take); left -= take; changedMoney.Add(moneyId); }
+            }
+            if (left != 0) throw new InvalidOperationException("咖啡馆升级余额不足");
+            var inventory = HouseFeature.ReadOrCreate(player, _house, session.Id);
+            upgraded = state with { Level = next, Comfort = HouseComfort.Calculate(_house, inventory, next, _cafe.MaxComfort) };
+            WriteMoodState(session, player, upgraded, notify: false);
+        }, checkpoint: false)) return Fail(session, cmd, 1);
 
         Log.Info($"[session {session.Id}] 咖啡馆升级 lv={cur} → {next}" +
                  $"（消耗金币 {row.NeedGold} → 余 {player.GetMoney(GoldMoneyId)}；" +
                  $"人气门槛 {row.NeedHot}/当前 {state.Hot}、玩家等级门槛 {row.NeedLevel}/LV.{player.Level}）");
 
         // ★ 先推货币变更（pf 1029），再回业务包 —— 与商店/养成域同一条时序规矩
-        GameNotify.PushMoney(session, player, GoldMoneyId);
+        GameNotify.PushMoney(session, player, changedMoney);
 
         // LuaCall.lua's level-up callback applies comfort, including zero.
         Reply(session, cmd, new JsonObject { ["level"] = next, ["comfort"] = upgraded.Comfort });
@@ -941,14 +971,17 @@ public sealed class CafeBizFeature : IGameFeature
     /// 客户端那边 `AddCacheGold` 只是本地预显示，真值仍以服务端为准。
     /// </summary>
     private Task OnDrinkOffCoffee(ClientSession session, int cmd, JsonNode? param)
-        => SettleDrink(session, cmd, param, true);
+    {
+        SettleDrink(session, cmd, param, true);
+        return Task.CompletedTask;
+    }
 
-    private Task SettleDrink(ClientSession session, int cmd, JsonNode? param, bool reply)
+    private bool SettleDrink(ClientSession session, int cmd, JsonNode? param, bool reply, long? atTime = null, bool persist = true)
     {
         if (session.Tag is not Player player)
         {
             Log.Warn($"[session {session.Id}] Cafe_DrinkOffCoffee({cmd}) 到达但会话未登录，忽略");
-            return Task.CompletedTask;
+            return false;
         }
 
         // ★ 上行可能是 JsonArray（真机上 115 就是空数组）⇒ 必须先判类型再取键，
@@ -958,14 +991,14 @@ public sealed class CafeBizFeature : IGameFeature
         if (idx < 0)
         {
             Log.Warn($"[session {session.Id}] Cafe_DrinkOffCoffee 缺 customeridx（param={param?.ToJsonString()}）—— 不回包");
-            return Task.CompletedTask;
+            return false;
         }
 
         var state = CafeFeature.ReadState(player, _cafe);
         // ★ 第 4 个参数是 **dayIndex**（今日顾客按天重算），不是 sessionId ——
         //   传错会让每次调用都重算「今日顾客」，同一天内两次拿到不同集合。
         var content = CafeFeature.ReadContent(player, state, _cafe,
-                                             CafeFeature.CafeDayIndex(DateTimeOffset.UtcNow), session.Id);
+                                             CafeFeature.CafeDayIndex(DateTimeOffset.FromUnixTimeSeconds(atTime ?? Clock())), session.Id);
 
         // 找到这位顾客所在的座位（座位上带 CoffeeType = 他喝的那杯）
         var seat = content.Seats.FirstOrDefault(s => s.CustomerIdx == idx);
@@ -974,12 +1007,26 @@ public sealed class CafeBizFeature : IGameFeature
             // 对应原厂注释里的 error = -2「找不到顾客」。客户端没有错误分支 ⇒ 不回包。
             Log.Warn($"[session {session.Id}] Cafe_DrinkOffCoffee customeridx={idx} 不在任何座位上" +
                      $"（座位 {content.Seats.Count} 个）—— 不回包（对应原厂 error=-2）");
-            return Task.CompletedTask;
+            return false;
         }
 
         var (earnBase, earnEx, guestStar) = ComputeEarn(seat, player.Roleid, idx);
+        // UI_CoffeeList/UI_CoffeeSupplyTips advertise these configured comfort bonuses.
+        var comfortRow = _comfort?.Rows.FirstOrDefault(r => _comfort.Int(r, "Low") <= state.Comfort
+            && _comfort.Int(r, "High") >= state.Comfort);
+        if (comfortRow is not null)
+        {
+            for (int slot = 0; slot < 2; slot++)
+            {
+                int percent = Math.Max(0, _comfort!.Int(comfortRow, slot == 0 ? "AddEarn_Coin" : "AddEarn_Coffee"));
+                earnBase[slot] = checked((int)((long)earnBase[slot] * (100L + percent) / 100));
+                earnEx[slot] = checked((int)((long)earnEx[slot] * (100L + percent) / 100));
+            }
+        }
 
-        int settlementDay = CafeFeature.CafeDayIndex(DateTimeOffset.UtcNow);
+        var staffCarry = PlanStaffBonus(session, player, state, seat.CustomerType, atTime ?? Clock(), earnBase, earnEx);
+
+        int settlementDay = CafeFeature.CafeDayIndex(DateTimeOffset.FromUnixTimeSeconds(atTime ?? Clock()));
         var daily = player.Extra.TryGetValue("cafeDailyEarnings", out var dn) ? dn as JsonObject : null;
         bool sameDay = ReadInt(daily?["day"], int.MinValue) == settlementDay;
         int dailyGold = sameDay ? Math.Max(0, ReadInt(daily?["gold"])) : 0;
@@ -998,7 +1045,7 @@ public sealed class CafeBizFeature : IGameFeature
         };
         if (reportTotals.Any(v => v < 0 || v > int.MaxValue) ||
             reportBefore.OutList.GetValueOrDefault(seat.CoffeeType) == int.MaxValue)
-            return Task.CompletedTask;
+            return false;
 
         // Validate the whole settlement before changing money, seats or report counters.
         long goldGain = (long)earnBase[0] + earnEx[0];
@@ -1008,36 +1055,49 @@ public sealed class CafeBizFeature : IGameFeature
             (long)player.GetMoney(GoldMoneyId) + goldGain > int.MaxValue ||
             (long)player.GetMoney(CoffeeCoinMoneyId) + coinGain > int.MaxValue ||
             (long)state.Hot + hotGain > int.MaxValue)
-            return Task.CompletedTask;
+            return false;
 
-        if (goldGain > 0) player.AddMoney(GoldMoneyId, (int)goldGain);
-        if (coinGain > 0) player.AddMoney(CoffeeCoinMoneyId, (int)coinGain);
+        if (!CafeDailySales.TryPlan(player, _cafe.Guests.Keys, settlementDay, seat.CustomerType,
+            [(int)goldGain, (int)coinGain, (int)hotGain], out var dailySales))
+            return false;
+
         int newHot = (int)(state.Hot + hotGain);
-
-        player.Extra["cafeDailyEarnings"] = new JsonObject
+        Action apply = () =>
         {
-            ["day"] = settlementDay, ["gold"] = (long)dailyGold + goldGain,
-            ["coin"] = (long)dailyCoin + coinGain
+            if (staffCarry is not null) player.Extra[StaffCarryKey] = staffCarry;
+            if (goldGain > 0) player.AddMoney(GoldMoneyId, (int)goldGain);
+            if (coinGain > 0) player.AddMoney(CoffeeCoinMoneyId, (int)coinGain);
+
+            player.Extra["cafeDailyEarnings"] = new JsonObject
+            {
+                ["day"] = settlementDay, ["gold"] = (long)dailyGold + goldGain,
+                ["coin"] = (long)dailyCoin + coinGain
+            };
+
+            // ---- 顾客离场：清空该座位、消耗那杯咖啡 ----
+            var seats = content.Seats.ToList();
+            seats[seats.IndexOf(seat)] = seat with { CustomerIdx = null, CustomerType = 0, CoffeeType = 0, StartTime = 0 };
+            // ★ CafeContent 是 init-only ⇒ 用 CloneWith 整体重建（不能直接赋值）
+            var updated = CloneWith(content, seats: seats);
+
+            // ★ 累加进营业报告（122 纯下行时用）
+            AccumulateReport(player, seat.CoffeeType, earnBase, earnEx);
+            CafeDailySales.Apply(player, dailySales);
+
+            if (persist) WriteMoodState(session, player, state with { Hot = newHot }, updated, notify: false);
+            else CafeFeature.WriteState(player, state with { Hot = newHot }, updated);
+
         };
-
-        // ---- 顾客离场：清空该座位、消耗那杯咖啡 ----
-        var seats = content.Seats.ToList();
-        seats[seats.IndexOf(seat)] = seat with { CustomerIdx = null, CustomerType = 0, CoffeeType = 0, StartTime = 0 };
-        // ★ CafeContent 是 init-only ⇒ 用 CloneWith 整体重建（不能直接赋值）
-        var updated = CloneWith(content, seats: seats);
-
-        // ★ 累加进营业报告（122 纯下行时用）
-        AccumulateReport(player, seat.CoffeeType, earnBase, earnEx);
-
-        WriteMoodState(session, player, state with { Hot = newHot }, updated);
-        _ctx.Store.Save(player);
+        if (persist) { if (!SaveCoffeeChange(session, player, apply)) return false; }
+        else apply();
 
         Log.Info($"[session {session.Id}] 顾客喝完结算 customeridx={idx}（{guestStar}★、座位 {seat.Position}、" +
                  $"咖啡 {seat.CoffeeType}）：基础 [金 {earnBase[0]}/咖啡币 {earnBase[1]}/人气 {earnBase[2]}]、" +
                  $"附加 [{earnEx[0]}/{earnEx[1]}/{earnEx[2]}]；人气 {state.Hot} → {newHot}");
 
         // ★ 先推货币变更，再回业务包
-        GameNotify.PushMoney(session, player, new[] { GoldMoneyId, CoffeeCoinMoneyId });
+        if (persist) GameNotify.PushMoney(session, player, new[] { GoldMoneyId, CoffeeCoinMoneyId });
+        // SaveCoffeeChange already synchronized changed daily-sale and mood tasks after commit.
 
         // ★★ 三个字段缺一不可，且两个 earn 必须是三元素数组
         if (reply) Reply(session, cmd, new JsonObject
@@ -1047,7 +1107,7 @@ public sealed class CafeBizFeature : IGameFeature
             ["earn_ex"] = new JsonArray { earnEx[0], earnEx[1], earnEx[2] },
             ["hot"] = newHot,
         });
-        return Task.CompletedTask;
+        return true;
     }
 
     // =================================================================
@@ -1167,7 +1227,10 @@ public sealed class CafeBizFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        var now = DateTimeOffset.UtcNow;
+        if ((param as JsonObject)?["twinReplay"] is JsonValue replay && replay.TryGetValue<bool>(out bool twins) && twins)
+            return ReadInt(param?["girlId"], 0) == 6 ? ClaimTwinBirthdayCafeGift(session, cmd, player) : Task.CompletedTask;
+
+        var now = DateTimeOffset.FromUnixTimeSeconds(Clock());
         var today = _cafe.Birthdays.FirstOrDefault(b => b.Month == now.Month && b.Day == now.Day);
         if (today is null)
         {
@@ -1202,6 +1265,40 @@ public sealed class CafeBizFeature : IGameFeature
 
         // ★★ 成功必须回 nRet = 0（数值），失败则完全不回包
         Reply(session, cmd, new JsonObject { ["nRet"] = 0 });
+        return Task.CompletedTask;
+    }
+
+    private Task ClaimTwinBirthdayCafeGift(ClientSession session, int cmd, Player player)
+    {
+        const int girl = 6;
+        const int claimTask = 54;
+        var birthday = _cafe.Birthdays.FirstOrDefault(row => row.GirlId == girl);
+        if (birthday is null || !player.Girls.Any(row => row.Girlid == girl)) return Task.CompletedTask;
+        lock (player)
+        {
+            if (player.GetTask(BirthdayReplayFeature.TwinsGroup, claimTask) != 0) return Task.CompletedTask;
+            RewardGrantResult grant;
+            using (var mutation = new ActivityMutation(player))
+            {
+                try
+                {
+                    grant = _ctx.Rewards.Grant(player, birthday.Awards, RewardSource.Extra);
+                    if (grant.Rewards.Count != birthday.Awards.Count)
+                        throw new InvalidDataException("Incomplete twin birthday café rewards");
+                    player.SetTask(BirthdayReplayFeature.TwinsGroup, claimTask, 1);
+                    _ctx.Store.SaveRequired(player);
+                    mutation.Commit();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn($"Twin birthday café reward rolled back: {ex.Message}");
+                    return Task.CompletedTask;
+                }
+            }
+            GameNotify.PushRewards(session, player, grant);
+            GameNotify.PushTaskValues(session, [new(Player.ComposeTaskId(BirthdayReplayFeature.TwinsGroup, claimTask), 1)]);
+            Reply(session, cmd, new JsonObject { ["nRet"] = 0, ["twinReplay"] = true });
+        }
         return Task.CompletedTask;
     }
 
@@ -1367,6 +1464,7 @@ public sealed class CafeBizFeature : IGameFeature
         int cleared = 0;
         foreach (int id in _cafe.Coffees.Keys.Where(k => k > 0 && k < MaxCoffeeId).OrderBy(k => k))
         {
+            if(_cafe.Coffees[id].InitiallyLearned)continue;
             int bits = player.GetTask(CoffeeTaskGroup, id);
             if ((bits & (1 << CoffeeLearnedBit)) == 0)
                 continue;
@@ -1419,8 +1517,16 @@ public sealed class CafeBizFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        if (_mood.Leave(session, player, DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
-            _ctx.Store.Save(player);
+        long now = Clock();
+        var business = player.Extra.GetValueOrDefault(BusinessKey) as JsonObject;
+        if (business?["away"]?.ToString() != "true")
+        {
+            if (!SaveCoffeeChange(session, player, () =>
+            {
+                _mood.Leave(session, player, now, notify: false);
+                MarkAway(player, now);
+            }, checkpoint: false)) return Task.CompletedTask;
+        }
         int useTime = ReadInt((param as JsonObject)?["usetime"]);
         Log.Info($"[session {session.Id}] 玩家离开咖啡馆（停留 {useTime} 秒）");
 
@@ -1505,11 +1611,13 @@ public sealed class CafeBizFeature : IGameFeature
                  + $"（{acc.OutList.Count} 种）、基础 [金 {acc.BaseGold}/咖啡币 {acc.BaseCoin}/人气 {acc.BaseHot}]"
                  + $"、附加 [{acc.ExGold}/{acc.ExCoin}/{acc.ExHot}]");
 
+        // Persist report consumption before sending; this never credits money again.
+        if (!SaveCoffeeChange(session, player, () =>
+        {
+            player.Extra.Remove(ReportExtraKey);
+            player.Extra.Remove(OfflineReportKey);
+        }, checkpoint: false)) return;
         _ctx.LuaCalls.CallClient(session, ReportCmd, payload);
-
-        // 推完清零 —— 一份报告只汇报「上次报告以来」的成果
-        player.Extra.Remove(ReportExtraKey);
-        _ctx.Store.Save(player);
     }
 
     /// <summary>营业报告的累计值。</summary>
@@ -1614,7 +1722,7 @@ public sealed class CafeBizFeature : IGameFeature
         // ★ 第 4 个参数是 **dayIndex**（今日顾客按天重算），不是 sessionId ——
         //   传错会让每次调用都重算「今日顾客」，同一天内两次拿到不同集合。
         var content = CafeFeature.ReadContent(player, state, _cafe,
-                                             CafeFeature.CafeDayIndex(DateTimeOffset.UtcNow), session.Id);
+                                             CafeFeature.CafeDayIndex(DateTimeOffset.FromUnixTimeSeconds(Clock())), session.Id);
 
         // ★ 回包是**裸数组**（不是 { list = [...] }）
         var arr = new JsonArray();
@@ -1690,7 +1798,7 @@ public sealed class CafeBizFeature : IGameFeature
         // ★ 第 4 个参数是 **dayIndex**（今日顾客按天重算），不是 sessionId ——
         //   传错会让每次调用都重算「今日顾客」，同一天内两次拿到不同集合。
         var content = CafeFeature.ReadContent(player, state, _cafe,
-                                             CafeFeature.CafeDayIndex(DateTimeOffset.UtcNow), session.Id);
+                                             CafeFeature.CafeDayIndex(DateTimeOffset.FromUnixTimeSeconds(Clock())), session.Id);
 
         // 队列头的顾客
         if (content.Queue.Count == 0)
@@ -1717,7 +1825,7 @@ public sealed class CafeBizFeature : IGameFeature
         var guest = content.Queue[0];
         // 顾客点的那杯：取橱窗第一种（★ 原厂的选择规则未取证，这里取「先到先用」）
         var pick = content.Coffees[0];
-        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        long now = DateTimeOffset.FromUnixTimeSeconds(Clock()).ToUnixTimeSeconds();
 
         // ---- 顾客入座 ----
         var seats = content.Seats.ToList();
@@ -1741,8 +1849,8 @@ public sealed class CafeBizFeature : IGameFeature
             coffees[0] = pick with { Count = pick.Count - 1 };
 
         var updated = CloneWith(content, seats: seats, queue: queue, coffees: coffees);
-        WriteMoodState(session, player, state, updated);
-        _ctx.Store.Save(player);
+        if (!SaveCoffeeChange(session, player, () =>
+            WriteMoodState(session, player, state, updated, notify: false))) return Task.CompletedTask;
 
         Log.Info($"[session {session.Id}] 顾客入座 customeridx={guest.CustomerIdx}" +
                  $"（{guest.CustomerType} 型）→ 座位 {empty.Position}，点咖啡 {pick.CoffeeType}" +
@@ -1820,6 +1928,31 @@ public sealed class CafeBizFeature : IGameFeature
         x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
         x ^= x >> 31;
         return (int)(x % 100) < ratePercent;
+    }
+
+    // Coffee stock, payment, guest removal and reports are one persisted transaction.
+    private bool SaveCoffeeChange(ClientSession session, Player player, Action change, bool checkpoint = true)
+    {
+        var beforeTasks = new Dictionary<uint, int>(player.Tasks);
+        var beforeMood = player.Girls.ToDictionary(g => g.Girlid, g => g.Moodvalue);
+        using var mutation = new ActivityMutation(player);
+        try
+        {
+            change();
+            if (checkpoint) TouchBusiness(player, Clock());
+            _ctx.Store.SaveRequired(player);
+            mutation.Commit();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[cafe] 咖啡经营保存失败，已回退本次操作：{ex.Message}");
+            return false;
+        }
+        var changed = player.Tasks.Where(p => !beforeTasks.TryGetValue(p.Key, out int v) || v != p.Value).ToList();
+        if (changed.Count > 0) GameNotify.PushTaskValues(session, changed);
+        foreach (var girl in player.Girls)
+            if (beforeMood.TryGetValue(girl.Girlid, out uint mood) && mood != girl.Moodvalue) GameNotify.PushGirl(session, girl);
+        return true;
     }
 
     /// <summary>回一条失败（带 <c>nError</c>，客户端拼 <c>ui.Error.&lt;码&gt;</c> 弹提示）。</summary>

@@ -6,7 +6,7 @@ namespace SssjServer.Core.Cooperative;
 
 /// <summary>
 /// Original fight-frame TCP/UDP endpoint. Explicitly started by an owning backend; the game app does not start it yet.
-/// It handles transport/loading only and never sends a fight-start message or simulates combat.
+/// It handles transport/loading and trusted backend snapshots; never sends a fight-start message or simulates combat.
 /// </summary>
 public sealed class CoopTransportServer : IAsyncDisposable
 {
@@ -130,6 +130,8 @@ public sealed class CoopTransportServer : IAsyncDisposable
     }
 
     public Task PermitLoadingAsync(ulong roomId) => SendAsync(Rooms.PermitLoading(roomId));
+
+    public Task SendPendingStateAsync(ulong roomId) => SendAsync(Rooms.PendingState(roomId));
 
     public void Revoke(ulong roomId)
     {

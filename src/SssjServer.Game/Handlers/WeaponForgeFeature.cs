@@ -84,7 +84,7 @@ namespace SssjServer.Game.Handlers;
 /// 「免费抽」与主城红点（<c>UI_Main.lua:803</c>）在池 1 上都走不到，
 /// 但免费次数仍按配置实现（换池即生效）。
 /// </summary>
-public sealed class WeaponForgeFeature : IGameFeature, IGamePulseFeature
+public sealed partial class WeaponForgeFeature : IGameFeature, IGamePulseFeature
 {
     /// <summary>与 <see cref="WeaponFeature.Function"/> 同名（协处理器挂在同一个 sFunction 上）。</summary>
     public const string Function = WeaponFeature.Function;
@@ -145,6 +145,7 @@ public sealed class WeaponForgeFeature : IGameFeature, IGamePulseFeature
         });
         // ★ 协处理器，不抢 MapFunction（见类注释）
         ctx.AddFunctionCoHandler(Function, OnCommand);
+        ctx.MapFunction(FnSetWeaponCustomUp, OnSetWeaponCustomUp);
     }
 
     /// <summary>只处理 <c>nCmd == 0</c>；其余交回 <see cref="WeaponFeature"/>。</summary>
@@ -201,6 +202,13 @@ public sealed class WeaponForgeFeature : IGameFeature, IGamePulseFeature
             return;
         }
 
+        if (pool.JudgeType == 1 && !ValidWeaponChoice(pool,
+            player.GetTask(TaskGroup, TaskWeaponCustomChoice + pool.Id)))
+        {
+            Fail(session, ErrGeneric);
+            return;
+        }
+
         // 该池没有十连配置时降级成单抽（与角色卡域同口径）
         if (ten && !pool.HasTen)
         {
@@ -235,6 +243,8 @@ public sealed class WeaponForgeFeature : IGameFeature, IGamePulseFeature
         }
 
         var payment = paymentBefore.After(player);
+        BirthdayProgress.Supply(_ctx.Missions, player, payment, spend.ChangedMoney,
+            ten && spend.ChangedItems.Count > 0, 900, spend.ChangedTasks);
 
         // ---- ③ 抽取 ----
         var seed = _table.GetSeed(pool.CardStarSeedId);
@@ -302,7 +312,7 @@ public sealed class WeaponForgeFeature : IGameFeature, IGamePulseFeature
         player.SetTask(TaskGroup, protectKey, times);
 
         int star = PickStar(pool, seed, times);
-        var entry = PickEntry(pool, star);
+        var entry = PickEntry(pool, star, player.GetTask(TaskGroup, TaskWeaponCustomChoice + pool.Id));
         return new WeaponDraw(entry, times);
     }
 
@@ -369,28 +379,28 @@ public sealed class WeaponForgeFeature : IGameFeature, IGamePulseFeature
     }
 
     /// <summary>在指定星级内按原始权重抽一件武器。星级内没有时退化到全池。</summary>
-    private WeaponGachaEntry PickEntry(WeaponGachaPool pool, int star)
+    private WeaponGachaEntry PickEntry(WeaponGachaPool pool, int star, int choice)
     {
-        var candidates = pool.Entries.Values.Where(e => e.Rarity == star).ToList();
+        var candidates = WeaponWeights(pool, star, choice);
         if (candidates.Count == 0)
         {
             Log.Warn($"[weapon-gacha] 池 {pool.Id} 里没有 {star}★ 的武器，退化到全池随机");
-            candidates = pool.Entries.Values.ToList();
+            candidates = pool.Entries.Values.Select(e => (Entry: e, Weight: (double)Math.Max(0, e.RawRate))).ToList();
         }
 
-        int sum = candidates.Sum(e => Math.Max(0, e.RawRate));
+        double sum = candidates.Sum(e => e.Weight);
         if (sum <= 0)
-            return candidates[_rng.Next(candidates.Count)];
+            return candidates[_rng.Next(candidates.Count)].Entry;
 
-        int roll = _rng.Next(sum);
-        int acc = 0;
+        double roll = _rng.NextDouble() * sum;
+        double acc = 0;
         foreach (var e in candidates)
         {
-            acc += Math.Max(0, e.RawRate);
+            acc += e.Weight;
             if (roll < acc)
-                return e;
+                return e.Entry;
         }
-        return candidates[^1];
+        return candidates[^1].Entry;
     }
 
     // =================================================================
@@ -420,7 +430,7 @@ public sealed class WeaponForgeFeature : IGameFeature, IGamePulseFeature
     ///   <item>券够 ⇒ 扣券。★★ <b>十连也只扣 1 张</b>
     ///     （`WeaponForge.lua:190` <c>local n = 1</c> 恒定），因为单抽券 <c>(7,7,1,4)</c>
     ///     与十连券 <c>(7,10,1,4)</c> 是两种不同道具。</item>
-    ///   <item>券不够 ⇒ 用**免费钻石**按 <c>ExchangeRate × (isTen and 10 or 1)</c> 折算
+    ///   <item>券不够 ⇒ 免费地球币优先，付费余额补足，按 <c>ExchangeRate × (isTen and 10 or 1)</c> 折算
     ///     （`WeaponForge.lua:196` 判的是 <c>eMoneyType_Free_Diamond</c>，
     ///     `UI_WeaponSystemNEW.lua:723` 算的 rate）。</item>
     /// </list>
@@ -490,33 +500,36 @@ public sealed class WeaponForgeFeature : IGameFeature, IGamePulseFeature
             return r;
         }
 
-        // ④ 券不够 → 免费钻石折算
-        if (pool.CanUseFreeDiamond == 0)
+        // Match the confirmation dialog: use eligible free currency first, then paid.
+        long rate = (long)pool.ExchangeRate * (ten ? TenCount : 1);
+        if (rate <= 0 || rate > int.MaxValue)
         {
-            r.Reason = $"券 {_ctx.ItemTemplates.NameOf(g, d, p, l)} 不足（有 {stack?.Count ?? 0}）" +
-                       "，且该池 CanUseFreeDiamond=0 不允许用钻石";
+            r.Reason = $"ExchangeRate={pool.ExchangeRate} 无法折算地球币价格";
             return r;
         }
 
-        int rate = pool.ExchangeRate * (ten ? TenCount : 1);
-        if (rate <= 0)
+        int free = pool.CanUseFreeDiamond == 0 ? 0 : Math.Max(0, player.GetMoney(MoneyType.FreeDiamond));
+        int paid = Math.Max(0, player.GetMoney(MoneyType.PayDiamond));
+        if ((long)free + paid < rate)
         {
-            r.Reason = $"券 {_ctx.ItemTemplates.NameOf(g, d, p, l)} 不足（有 {stack?.Count ?? 0}）" +
-                       $"，且 ExchangeRate={pool.ExchangeRate} 无法折算钻石价";
+            r.Reason = $"补给券和地球币不足（需 {rate} 地球币）";
             return r;
         }
 
-        int freeDiamond = player.GetMoney(MoneyType.FreeDiamond);
-        if (freeDiamond < rate)
+        int useFree = (int)Math.Min(free, rate);
+        int usePaid = (int)rate - useFree;
+        if (useFree > 0)
         {
-            r.Reason = $"券 {_ctx.ItemTemplates.NameOf(g, d, p, l)} 不足（有 {stack?.Count ?? 0}）" +
-                       $"，免费钻石也不足（有 {freeDiamond}，需 {rate}）";
-            return r;
+            player.SetMoney(MoneyType.FreeDiamond, free - useFree);
+            r.ChangedMoney.Add(MoneyType.FreeDiamond);
+            r.Note($"免费地球币×{useFree}");
         }
-
-        player.SetMoney(MoneyType.FreeDiamond, freeDiamond - rate);
-        r.ChangedMoney.Add(MoneyType.FreeDiamond);
-        r.Note($"免费钻石×{rate}");
+        if (usePaid > 0)
+        {
+            player.SetMoney(MoneyType.PayDiamond, paid - usePaid);
+            r.ChangedMoney.Add(MoneyType.PayDiamond);
+            r.Note($"付费地球币×{usePaid}");
+        }
         r.Ok = true;
         return r;
     }

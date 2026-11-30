@@ -192,7 +192,7 @@ public sealed class PhoneMsgFeature : IGameFeature, IGamePulseFeature
     {
         _ctx = ctx;
         string dir = Path.GetFullPath(ctx.Options.SettingDirectory);
-        _table = PhoneMsgTable.Load(dir);
+        _table = PhoneMsgTable.Load(dir, includePhoneIntro: ctx.Store.IsPhone);
         _cartoons = CartoonTable.Load(dir);
         _girlLove = GirlLoveTable.Load(dir);
         _chapters = ChapterTable.Load(dir);
@@ -274,6 +274,9 @@ public sealed class PhoneMsgFeature : IGameFeature, IGamePulseFeature
     }
 
     void IGamePulseFeature.OnPlayerPulse(ClientSession session, Player player)
+        => RefreshIncoming(session, player);
+
+    internal void RefreshIncoming(ClientSession session, Player player)
     {
         lock (player)
         {
@@ -898,6 +901,9 @@ public sealed class PhoneMsgFeature : IGameFeature, IGamePulseFeature
         foreach (var ev in _table.AllLetterEvents)
         {
             var cfg = _table.Letter(ev.Id);
+            if (_ctx.Store.IsPhone && ev.Id == 10001 &&
+                (!PhoneNewSaveRecovery.IsNormal(player) || player.GetGirl(7) is null ||
+                    !PhoneNewSaveRecovery.Passed(player, 1, 5))) continue;
             if (state.DeletedLetters.Contains(ev.Id)) continue;
             if (cfg is null)
                 continue;                       // 孤儿配置（指向旧表 LetterInfo.txt）

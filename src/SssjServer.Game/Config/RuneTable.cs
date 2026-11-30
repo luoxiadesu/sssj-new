@@ -146,6 +146,8 @@ public sealed class RuneTable
     /// <summary>符文模板数。</summary>
     public int RuneCount => _runes.Count;
 
+    public IReadOnlyCollection<RuneRow> Templates => _runes.Values;
+
     /// <summary>突破配置数。</summary>
     public int BreakCount => _break.Count;
 

@@ -91,13 +91,10 @@ internal sealed class ChallengeSeasons
                 int previous = Number(state["cycle"]);
                 if (previous > cycle.Cycle) return false; // Clock rollback cannot reset progress.
                 if (previous < 1) throw new InvalidDataException("Invalid challenge calendar cycle");
-                if ((previous < cycle.Cycle || now >= _table.CycleAt(now).End) && !Flag(state["settled"]))
-                {
-                    Settle(player, state, added, now);
-                    dirty = true;
-                }
                 if (previous < cycle.Cycle)
                 {
+                    if (!Flag(state["settled"]))
+                        Settle(player, state, added, now);
                     Archive(player, state);
                     foreach (uint task in player.Tasks.Keys.Where(IsChallengeTask).ToArray())
                     {
@@ -162,7 +159,6 @@ internal sealed class ChallengeSeasons
                 added.Add(mail);
             }
         }
-        Archive(player, state);
     }
 
     private static void Archive(Player player, JsonObject state)

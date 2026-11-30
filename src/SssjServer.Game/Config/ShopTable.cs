@@ -141,8 +141,8 @@ public sealed class ShopTabRow
     /// <summary>普通/活动商店（<c>OnOff == 1</c>）。</summary>
     public bool IsNormalShop => OnOff == ShopTable.OnOffNormal;
 
-    /// <summary>配了时间窗（两端都有）。单端配置在现网不存在。</summary>
-    public bool HasTimeWindow => BeginTime > 0 && EndTime > 0;
+    /// <summary>配了时间窗（两端都有）。往期活动 21 至 23 的兑换商店常驻。</summary>
+    public bool HasTimeWindow => ShopId is not (30001 or 30002 or 30003 or 30004 or 30017 or 30022 or 30027 or 30031 or 30033 or 30034 or 30036 or 30037 or 30045 or 30046 or 30047) && BeginTime > 0 && EndTime > 0;
 
     /// <summary>
     /// 此刻是否在开放期。口径**照抄** <c>ShopTabLogicC:CheckShopOpen</c>（<c>ShopTabLogicC.lua:83..94</c>）：
@@ -151,8 +151,7 @@ public sealed class ShopTabRow
     /// （与抽卡的左闭右开不同，别照抄 <see cref="GachaPool.IsOpenAt"/>）。
     /// </summary>
     public bool IsOpenAt(long now)
-        // Tower 21 is replayed locally; its original exchange shop follows that replay window.
-        => !HasTimeWindow || (now >= BeginTime && now <= (ShopId == 30045 ? 3376684800L : EndTime));
+        => !HasTimeWindow || (now >= BeginTime && now <= EndTime);
 
     /// <summary>
     /// 下一次手动刷新要花多少钱。
@@ -436,6 +435,10 @@ public sealed class ShopTable
     /// <summary>社团商店 id（<c>GoodsLogicC.lua:5</c>）—— **唯一会读 <c>pos</c> 的店**。</summary>
     public const int ClubShopId = 20006;
 
+    internal const int WeaponPartSupplyShopId = 20002;
+    internal const int PurplePartBoxGoodsId = 20225;
+    internal const int GoldPartBoxGoodsId = 20226;
+
     private readonly Dictionary<int, ShopTabRow> _shops = new();
     private readonly Dictionary<int, GoodsRow> _goodsById = new();
     private readonly Dictionary<int, List<GoodsRow>> _goodsByShop = new();
@@ -482,7 +485,7 @@ public sealed class ShopTable
     /// <summary>
     /// 从 setting 目录加载两张表。任一缺失 → 该部分降级为空并打 WARN，**不抛异常**。
     /// </summary>
-    public static ShopTable Load(string settingDir)
+    public static ShopTable Load(string settingDir, bool includeWeaponPartSupplies = false)
     {
         var table = new ShopTable();
 
@@ -644,6 +647,12 @@ public sealed class ShopTable
             }
         }
 
+        if (includeWeaponPartSupplies && table._goodsByShop.TryGetValue(WeaponPartSupplyShopId, out var supplyGoods))
+        {
+            table.AddWeaponPartBox(supplyGoods, PurplePartBoxGoodsId, 21, 3, "紫色武器零件自选箱");
+            table.AddWeaponPartBox(supplyGoods, GoldPartBoxGoodsId, 13, 4, "金色武器零件自选箱");
+        }
+
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         int openShops = table.Shops.Count(s => s.IsOpenAt(now));
         Log.Info($"[setting] {ShopFileName} 载入 {table._shops.Count} 个商店" +
@@ -656,6 +665,18 @@ public sealed class ShopTable
                  (typeMismatch > 0 ? $"，ShopType 不匹配 {typeMismatch} 行" : "") +
                  (ruleMismatch > 0 ? $"，限量列与 RefreshRule 不匹配 {ruleMismatch} 行" : "") + "）");
         return table;
+    }
+
+    private void AddWeaponPartBox(List<GoodsRow> supplyGoods, int goodsId, int particular, int level, string name)
+    {
+        var goods = new GoodsRow
+        {
+            ShopType = 2, ShopId = WeaponPartSupplyShopId, GoodsId = goodsId, Name = name,
+            G = 8, D = 7, P = particular, L = level, MoneyType = MoneyType.Gold, Prices = [0],
+            RefreshLimitNum = 1,
+        };
+        _goodsById.Add(goodsId, goods);
+        supplyGoods.Add(goods);
     }
 
     // =====================================================================

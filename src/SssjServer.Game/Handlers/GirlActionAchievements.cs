@@ -20,7 +20,7 @@ internal static class GirlActionAchievements
                 29 => true,
                 66 or 174 => p.Count >= 2 && p[1] > 0 && girl == (uint)p[1],
                 148 => p.Count >= 3 && p[0] > 0 && girl == (uint)p[0] && trainingId == p[1],
-                234 => p.Count > 1 && p.Skip(1).Any(g => g > 0 && girl == (uint)g),
+                234 => m.Id != 4204 && p.Count > 1 && p.Skip(1).Any(g => g > 0 && girl == (uint)g),
                 _ => false,
             };
             if (!match || m.RequiredCount(true) <= 0) return false;

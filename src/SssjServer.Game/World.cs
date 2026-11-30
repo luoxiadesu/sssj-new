@@ -20,6 +20,7 @@ public sealed class World
     private readonly PlayerStore _store;
     private readonly bool _skipTutorial;
     private readonly bool _grantStarter;
+    private readonly bool _phone;
     private readonly bool _refillVigourOnLogin;
     private readonly int _startGold;
     private readonly int _startDiamond;
@@ -51,6 +52,7 @@ public sealed class World
         _store = store;
         _skipTutorial = options.SkipTutorial;
         _grantStarter = options.GrantStarter;
+        _phone = options.ServerName == "手机单机";
         _refillVigourOnLogin = options.RefillVigourOnLogin;
         _startGold = options.StartGold;
         _startDiamond = options.StartDiamond;
@@ -238,7 +240,13 @@ public sealed class World
         // value=6 使第一个分支为真 → OnUpdateEnd 走 Map.LoadById(2) → UI.ClearStack()
         // → UI.Open('UI_Main') 主城分支，而不是教程分支。
         // 只在“首次建号”时播种；从磁盘加载的玩家不经过这里，其存盘值优先。
-        if (_skipTutorial)
+        if (account == "offline-normal" || _phone && account.StartsWith("offline-save-", StringComparison.Ordinal))
+        {
+            // Clear either tutorial gate in the early login sync for a new normal save.
+            p.SetTask(1, 14, 0);
+            p.SetTask(1, 15, 0);
+        }
+        else if (_skipTutorial)
             p.SetTask(1, 15, 6);
 
         // 起始角色卡 + 编队（同样只在首次建号时发放；GrantStarter=false 则不发）。

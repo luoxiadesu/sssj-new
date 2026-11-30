@@ -24,6 +24,14 @@ namespace SssjServer.Game.Tests;
 /// </summary>
 public class SignUpFeatureTests
 {
+    // Successful make-up signing requires a missed earlier day. The real 1st of a
+    // month has none, so these fixtures must not depend on the machine's date.
+    private static async Task<FeatureHarness> ResignHarness(string account)
+    {
+        var h=await FeatureHarness.CreateAsync(account);
+        h.Module.FindFeature<SignUpFeature>()!.Clock=()=>new DateTimeOffset(2026,10,15,12,0,0,TimeSpan.FromHours(8));
+        return h;
+    }
     // ================= 配置表 =================
 
     [Fact]
@@ -46,10 +54,10 @@ public class SignUpFeatureTests
     [Fact]
     public void SignDay_ShiftsByFourHours()
     {
-        Assert.Equal((8, 18), SignUpFeature.SignDay(new DateTimeOffset(2025, 8, 19, 3, 59, 0, TimeSpan.Zero)));
-        Assert.Equal((8, 19), SignUpFeature.SignDay(new DateTimeOffset(2025, 8, 19, 4, 0, 0, TimeSpan.Zero)));
+        Assert.Equal((8, 18), SignUpFeature.SignDay(new DateTimeOffset(2025, 8, 19, 3, 59, 0, TimeSpan.FromHours(8))));
+        Assert.Equal((8, 19), SignUpFeature.SignDay(new DateTimeOffset(2025, 8, 19, 4, 0, 0, TimeSpan.FromHours(8))));
         // 月初 03:00 会回退到上个月最后一天
-        Assert.Equal((7, 31), SignUpFeature.SignDay(new DateTimeOffset(2025, 8, 1, 3, 0, 0, TimeSpan.Zero)));
+        Assert.Equal((7, 31), SignUpFeature.SignDay(new DateTimeOffset(2025, 8, 1, 3, 0, 0, TimeSpan.FromHours(8))));
     }
 
     // ================= 签到 =================
@@ -107,7 +115,7 @@ public class SignUpFeatureTests
     }
 
     [Fact]
-    public async Task Sign_Twice_SecondIsIgnoredWithoutReply()
+    public async Task Sign_Twice_SecondHasExplicitErrorWithoutRewards()
     {
         using var h = await FeatureHarness.CreateAsync("sign-twice");
 
@@ -119,13 +127,14 @@ public class SignUpFeatureTests
 
         // 重复签到：不加次数、不再回包（正常流程里客户端已隐藏按钮）
         Assert.Equal(countAfterFirst, h.Player.GetTask(SignUpFeature.TaskGroup, SignUpFeature.TaskMonthCount));
-        Assert.Equal(outboundAfterFirst, h.Outbound.Count);
+        Assert.Equal(outboundAfterFirst+1, h.Outbound.Count);
+        Assert.Equal(1,JsonNode.Parse(h.LastOutbound.Json)!["nError"]!.GetValue<int>());
     }
 
     [Fact]
     public async Task Resign_DoesNotConsumeTodayFlag_ButCountsBoth()
     {
-        using var h = await FeatureHarness.CreateAsync("sign-resign");
+        using var h = await ResignHarness("sign-resign");
 
         await h.DispatchFunctionAsync(SignUpFeature.UpFunction, $"{{\"nType\":{SignUpFeature.TypeResign}}}");
 
@@ -147,7 +156,7 @@ public class SignUpFeatureTests
     [Fact]
     public async Task Resign_WithTicket_ConsumesTicketNotDiamond()
     {
-        using var h = await FeatureHarness.CreateAsync("sign-resign-ticket");
+        using var h = await ResignHarness("sign-resign-ticket");
         var (g, d, p, l) = SignUpFeature.ResignItem;
         var ticket = h.Player.AddItem(g, d, p, l, count: 2);
         int diamondBefore = h.Player.GetMoney(MoneyType.FreeDiamond);
@@ -163,7 +172,7 @@ public class SignUpFeatureTests
     [Fact]
     public async Task Resign_LastTicket_IsRemovedFromBag()
     {
-        using var h = await FeatureHarness.CreateAsync("sign-resign-last-ticket");
+        using var h = await ResignHarness("sign-resign-last-ticket");
         var (g, d, p, l) = SignUpFeature.ResignItem;
         var ticket = h.Player.AddItem(g, d, p, l, count: 1);
 
@@ -176,7 +185,7 @@ public class SignUpFeatureTests
     [Fact]
     public async Task Resign_WithoutTicket_ConsumesDiamond()
     {
-        using var h = await FeatureHarness.CreateAsync("sign-resign-diamond");
+        using var h = await ResignHarness("sign-resign-diamond");
         h.Player.SetMoney(MoneyType.FreeDiamond, 200);
 
         await h.DispatchFunctionAsync(SignUpFeature.UpFunction, $"{{\"nType\":{SignUpFeature.TypeResign}}}");
@@ -192,7 +201,7 @@ public class SignUpFeatureTests
     [Fact]
     public async Task Resign_CannotPay_IsRejectedWithoutSideEffect()
     {
-        using var h = await FeatureHarness.CreateAsync("sign-resign-poor");
+        using var h = await ResignHarness("sign-resign-poor");
         h.Player.SetMoney(MoneyType.FreeDiamond, SignUpFeature.ResignDiamondCost - 1);
         int goldBefore = h.Player.GetMoney(MoneyType.Gold);
 
@@ -201,7 +210,7 @@ public class SignUpFeatureTests
         Assert.Equal(0, h.Player.GetTask(SignUpFeature.TaskGroup, SignUpFeature.TaskResignCount));
         Assert.Equal(0, h.Player.GetTask(SignUpFeature.TaskGroup, SignUpFeature.TaskMonthCount));
         Assert.Equal(goldBefore, h.Player.GetMoney(MoneyType.Gold));   // 奖励没发
-        Assert.Empty(h.Outbound);                                      // 不回包
+        Assert.Equal(1,JsonNode.Parse(h.LastOutbound.Json)!["nError"]!.GetValue<int>()); // Explicit failure; no reward
     }
 
     /// <summary>普通签到不扣任何费用。</summary>

@@ -6,7 +6,7 @@ using Xunit;
 
 namespace SssjServer.Tests;
 
-public sealed class CoopTransportTests
+public sealed partial class CoopTransportTests
 {
     private const uint Map = (4u << 16) | 1;
     private static byte[] Hex(string value) => Convert.FromHexString(value.Replace(" ", ""));

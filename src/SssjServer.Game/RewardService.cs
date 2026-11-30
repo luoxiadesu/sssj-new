@@ -296,6 +296,8 @@ public sealed class RewardService
     /// **就地展开成箱内的 <c>Fix</c> 物品**，而不是把礼包本体塞进背包 ——
     /// 这是「十面妆造买了皮肤却什么都没得到」的修法（见 <see cref="ItemBoxTable"/> 类注释 §0）。
     /// </summary>
+    public WeaponCalibrationTable? WeaponCalibration { get; set; }
+    internal Handlers.WeaponPartInitialization? WeaponParts { get; set; }
     public ItemBoxTable? Boxes { get; set; }
 
     /// <summary>
@@ -312,6 +314,7 @@ public sealed class RewardService
     public RikiCardTable? RikiCards { get; set; }
     public MissionTable? Missions { get; set; }
     public HouseTable? Furniture { get; set; }
+    public CollectionUnlockTable? Collections { get; set; }
 
     internal bool IsCafeFurniture(uint g, uint d, uint p, uint l)
         => _templates.Get(g, d, p, l)?.ClassName == "CafeItemAuto";
@@ -496,11 +499,29 @@ public sealed class RewardService
     }
 
     /// <summary>发一个四元组（已完成概率/语义判定）。</summary>
+    internal bool TryGrantCollection(Player player,RewardGrantResult result,uint g,uint d,uint p,uint l,int count,int flag,long? now=null)
+    {
+        if(Collections?.ForItem(_templates.Get(g,d,p,l)) is not {} entry)return false;
+        Collections.Grant(player,entry,count,now??Collections.Clock(),result);
+        result.AddReward(new GrantedReward(g,d,p,l,(uint)count,flag,0,0,_templates.NameOf(g,d,p,l)));return true;
+    }
+
     private void GrantOne(Player player, RewardGrantResult result,
                           uint g, uint d, uint p, uint l, int count, int flag, int? cardLevel,
                           int depth = 0)
     {
         string name = _templates.NameOf(g, d, p, l);
+        if(TryGrantCollection(player,result,g,d,p,l,count,flag))return;
+        // ActivePointAuto is an automatic counter, never an inventory stack.
+        if(g==15 && d==9 && p==1 && l==1)
+        {
+            int points=checked(player.GetTask(5,30000)+count);
+            player.SetTask(5,30000,points);
+            result.NoteTask(Player.ComposeTaskId(5,30000),points);
+            result.AddReward(new GrantedReward(g,d,p,l,(uint)count,flag,0,0,name));
+            return;
+        }
+
 
         if (IsCafeFurniture(g, d, p, l))
         {
@@ -537,12 +558,31 @@ public sealed class RewardService
         if (_templates.TryGetMoneyId(g, d, p, l, out int moneyId))
         {
             player.AddMoney(moneyId, count);
+            if (g == 15 && p == 1 && l == 1 && Missions is not null)
+                EarlierTowerMissions.TokensGained(player, Missions, d, count, result);
+            if (g == 15 && d == 111 && p == 1 && l == 1 && Missions is not null)
+                Tower21Missions.TokensGained(player, Missions, count, result, 17);
+            if (g == 15 && d == 118 && p == 1 && l == 1 && Missions is not null)
+                Tower21Missions.TokensGained(player, Missions, count, result, 18);
+            if (g == 15 && d == 119 && p == 1 && l == 1 && Missions is not null)
+                Tower21Missions.TokensGained(player, Missions, count, result, 19);
             if (g == 15 && d == 127 && p == 1 && l == 1 && Missions is not null)
                 Tower21Missions.TokensGained(player, Missions, count, result);
+            if (g == 15 && d == 120 && p == 1 && l == 1 && Missions is not null)
+                Tower21Missions.TokensGained(player, Missions, count, result, 20);
+            if (g == 15 && d is 129 or 131 && p == 1 && l == 1 && Missions is not null)
+                Tower21Missions.TokensGained(player, Missions, count, result, d == 129 ? 22 : 23);
             result.NoteMoney(moneyId);
             result.AddReward(new GrantedReward(g, d, p, l, (uint)count, flag, moneyId, 0, name));
             return;
         }
+
+        if (g != GenreCard && RikiCards is not null)
+            foreach (uint id in RikiCards.MarkOwned(player, g, d, p, l))
+            {
+                result.NoteRiki(id);
+                result.NoteTask(Player.ComposeTaskId(53, (int)id), 1);
+            }
 
         // ② Card/Weapon/Rune/Original：每份一个实例 guid，绝不叠加
         if (g <= InstanceGenreMax)
@@ -558,6 +598,9 @@ public sealed class RewardService
             for (int i = 0; i < instances; i++)
             {
                 var created = player.AddItem(g, d, p, l, count: 1);
+                if (g == 2 && WeaponCalibration?.Get(created) is { } weaponRule
+                    && Handlers.WeaponCalibration.Baseline(created, weaponRule) is { } skills) created.Skills = skills;
+                if (g == 4) WeaponParts?.InitializeReward(player, created);
                 lastGuid = created.Guid;
                 result.NoteItem(created);
             }

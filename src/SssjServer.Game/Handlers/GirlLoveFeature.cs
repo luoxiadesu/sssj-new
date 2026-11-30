@@ -396,6 +396,7 @@ public sealed class GirlLoveFeature : IGameFeature
         PledgeFeature.RecordAction(_pledge, player, (int)girlId, "GiftCount", taken, l);
         var unlocked = UnlockStories(player, girlId);
         unlocked.AddRange(UnlockSecrets(_love, player, girlId, new[] { g, d, p, l }));
+        BirthdayProgress.Gift(_ctx.Missions, player, girlId, l, taken, unlocked);
 
         _ctx.Store.Save(player);
 
@@ -638,6 +639,7 @@ public sealed class GirlLoveFeature : IGameFeature
 
         // ★★ 置 bit0 = 已领（保留 bit1..31 的进度）
         player.SetTask(MissionGroup, missionId, packed | 1);
+        BirthdayProgress.Add(_ctx.Missions, player, 47, 1, unlockedStories);
         _ctx.Store.Save(player);
 
         GameNotify.PushTaskValues(session, unlockedStories);

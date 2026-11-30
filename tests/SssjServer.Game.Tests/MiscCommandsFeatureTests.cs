@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using SssjServer.Game.Handlers;
 using Xunit;
 
@@ -27,16 +27,16 @@ public class MiscCommandsFeatureTests
 
     /// <summary>★ 必须回 <c>{ret=true}</c>：客户端据此才走 <c>Reward()</c>。</summary>
     [Fact]
-    public async Task 随机事件完成回ret为true()
+    public async Task 无待完成随机事件必须拒绝()
     {
-        var h = await FeatureHarness.CreateAsync(nameof(随机事件完成回ret为true));
+        var h = await FeatureHarness.CreateAsync(nameof(无待完成随机事件必须拒绝));
 
         int before = h.Outbound.Count;
         await h.DispatchLuaCallAsync(MiscCommandsFeature.CmdEventComplete, "{}");
 
         Assert.Equal(before + 1, h.Outbound.Count);
         var o = Assert.IsType<JsonObject>(LastTb(h));
-        Assert.True(o["ret"]!.GetValue<bool>());
+        Assert.False(o["ret"]!.GetValue<bool>());
     }
 
     /// <summary>★ 上行是裸数组也不能抛。</summary>

@@ -257,6 +257,7 @@ public sealed class CardTable
                 t._refit[(g, d, p, l)] = new CardRefitRow(
                     G: g, D: d, P: p, L: l,
                     CostType: costType,
+                    VigourToSync: rf.Int(row, "Vigour2Sync", 0),
                     Cost: refitCost.TryGetValue(costType, out var cr) ? cr : null,
                     Steps: steps);
             }
@@ -507,18 +508,7 @@ public sealed class CardTable
     //  突破
     // =================================================================
 
-    /// <summary>
-    /// 突破配置的 key：<b><c>Type = WeaponType * 10 + Rarity</c></b>。
-    ///
-    /// <para><b>★★ 这条编码规则是程序化验证过的（269/269 全命中）</b></para>
-    /// 对 <c>CharacterCard.txt</c> 全部 269 行算 <c>WeaponType(第43列) * 10 + Rarity(第22列)</c>，
-    /// 逐个查 <c>CharacterCardBreak.txt</c> 的 <c>Type</c> 全集
-    /// <c>{11..14, 21..24, 31..34, 41..44, 51..54}</c>（20 个两位数）⇒ <b>零未命中</b>。
-    /// 复现：见 <c>work/gap-analysis.md</c> §2.4②。
-    ///
-    /// ★ 表里另有 5 个三位数 <c>Type</c>（<c>141/241/341/441/541</c>）**不被任何普通卡命中**，
-    /// 属特殊卡，语义**未取证** —— 查不到就按「不可突破」处理，不要瞎猜。
-    /// </summary>
+    /// <summary>历史推算辅助函数，仅保留兼容测试；实际成长必须读取 CharacterCardTemplate.BreakType。</summary>
     public static int BreakTypeOf(int weaponType, int rarity) => weaponType * 10 + rarity;
 
     /// <summary>取某个突破类型的配置；未配置返回 null（⇒ 该卡不可突破）。</summary>
@@ -739,6 +729,7 @@ public sealed record CardRefitStep(int MissionId, int NeedSync);
 public sealed record CardRefitRow(
     int G, int D, int P, int L,
     int CostType,
+    int VigourToSync,
     CardRefitCostRow? Cost,
     IReadOnlyList<CardRefitStep> Steps)
 {

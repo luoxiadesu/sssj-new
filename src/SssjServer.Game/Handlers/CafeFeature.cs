@@ -234,7 +234,7 @@ public sealed class CafeFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        _ctx.PrepareCafeDownload(session, player);
+        if (!_ctx.PrepareCafeDownload(session, player)) return Task.CompletedTask;
         var now = DateTimeOffset.UtcNow;
         long baseTime = now.ToUnixTimeSeconds();
 
@@ -395,6 +395,7 @@ public sealed class CafeFeature : IGameFeature
             ["boxstatelist"] = pet is null ? new JsonArray() : CafePetFeature.BuildBoxStateList(pet),
             ["petstatelist"] = pet is null ? new JsonArray() : CafePetFeature.BuildPetStateList(pet),
             ["nextpetid"] = pet?.NextUid ?? FirstPetUid,
+            ["petlocklist"] = new JsonArray((pet?.Pets.Where(p => p.Locked).Select(p => (JsonNode?)JsonValue.Create(p.Uid)).ToArray()) ?? []),
         };
     }
 

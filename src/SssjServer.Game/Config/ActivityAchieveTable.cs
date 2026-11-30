@@ -3,7 +3,7 @@ using SssjServer.Core;
 namespace SssjServer.Game.Config;
 
 /// <summary>
-/// 活动成就（Template=2）的「活动 → 成就 id 列表」映射表。
+/// 福利页活动与成就奖励的映射表。
 /// 取证见 `work/activity-award-forensics.md` §4.2、台账 `docs/05` §29。
 ///
 /// <para><b>0. 只有一张表，其余全部复用已有的</b></para>
@@ -28,6 +28,8 @@ public sealed class ActivityAchieveTable
     /// <summary>活动成就所在的任务值 group（<c>MissionManager.Other_Group = 18</c>）。</summary>
     public const int AchieveGroup = MissionTable.OtherGroup;
 
+    internal const int EightDaySignInActivity = 29;
+
     private readonly Dictionary<int, List<int>> _byActivity = new();
 
     private ActivityAchieveTable() { }
@@ -35,33 +37,46 @@ public sealed class ActivityAchieveTable
     /// <summary>空表（配置缺失时降级：任何活动都查不到成就 ⇒ 领奖一律拒绝）。</summary>
     public static ActivityAchieveTable Empty { get; } = new();
 
-    /// <summary>载入 <c>ActivityTemplate2.txt</c>；缺表只降级、不抛。</summary>
+    /// <summary>载入已接入的福利页成就映射。</summary>
     public static ActivityAchieveTable Load(string settingDir)
     {
         var t = new ActivityAchieveTable();
         var table = SettingTable.LoadAuto(Path.Combine(settingDir, "ActivityTemplate2.txt"), "AchievementList");
-        if (table is null)
-            return t;
+        if (table is not null)
+            foreach (var row in table.Rows)
+            {
+                int id = table.Int(row, "Id", -1);
+                if (id <= 0)
+                    continue;
+                var list = ParseBraceList(table.Str(row, "AchievementList"));
+                if (list.Count > 0)
+                    t._byActivity[id] = list;
+            }
 
-        foreach (var row in table.Rows)
-        {
-            int id = table.Int(row, "Id", -1);
-            if (id <= 0)
-                continue;
-            var list = ParseBraceList(table.Str(row, "AchievementList"));
-            if (list.Count > 0)
-                t._byActivity[id] = list;
-        }
+        // The permanent eight-day sign-in uses Template 12 and three reward lists.
+        var signIn = SettingTable.Load(Path.Combine(settingDir, "EightDaysSignUp.txt"));
+        if (signIn is not null)
+            foreach (var row in signIn.Rows)
+                if (signIn.Int(row, "Id") == EightDaySignInActivity)
+                {
+                    var rewards = ParseBraceList(signIn.Str(row, "RewardList1Achievements"))
+                        .Concat(ParseBraceList(signIn.Str(row, "RewardList2Achievements")))
+                        .Concat(ParseBraceList(signIn.Str(row, "RewardList3Achievements")))
+                        .Distinct().ToList();
+                    if (rewards.Count == 8)
+                        t._byActivity[EightDaySignInActivity] = rewards;
+                }
 
-        // Restored tower 21 uses Template5, with permanent and daily achievement lists.
+        // Restored tower activities use Template5 for permanent and daily achievements.
         var towerTasks = SettingTable.Load(Path.Combine(settingDir, "ActivityTemplate5.txt"));
         if (towerTasks is not null)
             foreach (var row in towerTasks.Rows)
-                if (towerTasks.Int(row, "Id") == 262)
-                    t._byActivity[262] = ParseBraceList(towerTasks.Str(row, "AchievementList"))
-                        .Concat(ParseBraceList(towerTasks.Str(row, "DailyAchievementList"))).Distinct().ToList();
+                if (towerTasks.Int(row, "Id") is 27 or 31 or 33 or 35 or 39 or 44 or 49 or 68 or 73 or 80 or 118 or 137 or 157 or 181 or 194 or 205 or 210 or 222 or 224 or 239 or 262 or 276 or 285)
+                    t._byActivity[towerTasks.Int(row, "Id")] = ParseBraceList(towerTasks.Str(row, "AchievementList"))
+                        .Concat(ParseBraceList(towerTasks.Str(row, "DailyAchievementList"))).Distinct()
+                        .Select(id => towerTasks.Int(row, "Id") == 44 ? id + 60000 : id).ToList();
 
-        Log.Info($"[setting] 活动成就配置：{t._byActivity.Count} 个活动映射（含重开262）、" +
+        Log.Info($"[setting] 活动成就配置：{t._byActivity.Count} 个活动映射（含八日签到与第 16 至 23 期）、" +
                  $"共 {t._byActivity.Values.Sum(l => l.Count)} 条成就" +
                  $"（现网开放的是 2/3/14/15/16/108）");
         return t;
@@ -70,6 +85,8 @@ public sealed class ActivityAchieveTable
     /// <summary>该活动的成就 id 列表；未登记活动返回空。</summary>
     public IReadOnlyList<int> AchievesOf(int activityId)
         => _byActivity.TryGetValue(activityId, out var l) ? l : Array.Empty<int>();
+
+    internal IEnumerable<int> ActivityIds => _byActivity.Keys;
 
     /// <summary>该成就是否属于该活动（领奖闸门的第一道校验）。</summary>
     public bool Contains(int activityId, int achieveId)

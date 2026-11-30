@@ -1,4 +1,4 @@
-﻿using SssjServer.Core;
+using SssjServer.Core;
 
 namespace SssjServer.Game.Config;
 
@@ -177,6 +177,8 @@ public sealed record CafeCoffeeRow(
     string Cond1, int RequiredPlayerLevel = 0)
 {
     /// <summary>按顾客 <c>Prefer</c> 的列名取本咖啡对应的属性值（取证 CoffeeCommon.lua:499）。</summary>
+    public bool InitiallyLearned { get; init; }
+
     public int AttrByName(string prefer) => prefer switch
     {
         "Sweet" => Sweet,
@@ -290,7 +292,7 @@ public sealed record CafeLevelRow(
     //     NeedGold  —— 升级消耗的金币（CafeLogic.lua:471 用 CoffeeCommon.GetCurGold 比）
     int NeedLevel, int NeedHot, int NeedGold,
     // 满级人气兑换用（LuaCall 135 Cafe_GetMaxHotReward）
-    int TotalHot, int MaxCoffee = 0, int DailyLmtGold = 0, int DailyLmtCoffeeCoin = 0, int CoffeeCoinMax = 0, int OpenTrain = 0);
+    int TotalHot, int MaxCoffee = 0, int DailyLmtGold = 0, int DailyLmtCoffeeCoin = 0, int CoffeeCoinMax = 0, int OpenTrain = 0, int CustomerInterval = 0);
 
 /// <summary>
 /// 咖啡馆配置表集合（12 张表，全部平铺在 <c>extracted/setting/</c>）：
@@ -687,9 +689,11 @@ public sealed class CafeTable
     private static readonly object _cacheLock = new();
     private static readonly Dictionary<string, CafeTable> _cache = new(StringComparer.Ordinal);
 
+    internal string SourceDirectory { get; private set; } = "";
+
     private static CafeTable LoadUncached(string settingDir)
     {
-        var table = new CafeTable();
+        var table = new CafeTable { SourceDirectory = settingDir };
 
         // ---- PetFoodInfo.txt ----
         var petFood = SettingTable.Load(Path.Combine(settingDir, PetFoodFileName));
@@ -914,7 +918,9 @@ public sealed class CafeTable
                     coffees.Int(row, "Price"),
                     coffees.Int(row, "Cost"),
                     coffees.Str(row, "Cond1") ?? "",
-                    coffees.Int(row, "Cond3"));
+                    coffees.Int(row, "Cond3")) {
+                        InitiallyLearned=coffees.Int(row,"star")==1 && new[]{"Cond1","Cond2","Cond3","UnlockCostItem"}.All(k=>string.IsNullOrWhiteSpace(coffees.Str(row,k)))
+                    };
             }
         }
 
@@ -949,7 +955,7 @@ public sealed class CafeTable
                     levels.Int(row, "TotalHot"),
                     levels.Int(row, "MaxCoffee"),
                     levels.Int(row, "DailyLmtGold"), levels.Int(row, "DailyLmtCoffeeCoin"),
-                    levels.Int(row, "CoffeeCoinMax"), levels.Int(row, "OpenTrain"));
+                    levels.Int(row, "CoffeeCoinMax"), levels.Int(row, "OpenTrain"), levels.Int(row, "Customer"));
 
                 // ★ Level=10001 是满级人气兑换的专用行，顺手把它的 LevelAwards 解出来
                 if (level == MaxRewardLevelId)

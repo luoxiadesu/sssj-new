@@ -1,4 +1,4 @@
-﻿using System.Text.Json.Nodes;
+using System.Text.Json.Nodes;
 using System.Runtime.CompilerServices;
 using SssjServer.Core;
 using SssjServer.Game.Config;
@@ -35,14 +35,14 @@ internal sealed class GirlMoodRecovery
         return true;
     }
 
-    internal bool Leave(ClientSession session, Player player, long now)
+    internal bool Leave(ClientSession session, Player player, long now, bool notify = true)
     {
-        bool changed = Refresh(session, player, now);
+        bool changed = Refresh(session, player, now, notify);
         var meta = (JsonObject)player.Extra[ExtraKey]!;
         // A stale session must not close another session's cafe.
         if (meta["cafeSession"]?.ToString() != Token(session)) return changed;
         meta.Remove("cafeSession");
-        Refresh(session, player, now);
+        Refresh(session, player, now, notify);
         return true;
     }
 

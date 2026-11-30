@@ -165,12 +165,12 @@ public sealed class ChallengeTable
     internal ChallengeCycle CycleAt(long now)
     {
         long first = FirstBeginTime - 8 * 3600L;
-        if (FirstBeginTime <= 0 || _weeks.Count == 0 || now < first) return new(0, 0, 0, 0, 0, false);
-        int cycle = checked((int)((now - first) / OneWeek + 1));
+        if (FirstBeginTime <= 0 || _weeks.Count == 0) return new(0, 0, 0, 0, 0, false);
+        int cycle = checked((int)(Math.Max(0, now - first) / OneWeek + 1));
         long begin = first + (cycle - 1L) * OneWeek;
-        long end = begin + FirstEndTime - FirstBeginTime;
+        long rollover = begin + OneWeek;
         int content = Math.Clamp(cycle, _weeks.Min(w => w.WeekIndex), _weeks.Max(w => w.WeekIndex));
-        return new(cycle, content, begin, end, begin + OneWeek, cycle > _weeks.Max(w => w.WeekIndex));
+        return new(cycle, content, begin, rollover, rollover, cycle > _weeks.Max(w => w.WeekIndex));
     }
 
     /// <summary>
@@ -288,5 +288,5 @@ public sealed class ChallengeTable
 
 internal sealed record ChallengeCycle(int Cycle, int Content, long Begin, long End, long Clear, bool Replay)
 {
-    internal bool IsOpen(long now) => Cycle > 0 && now >= Begin && now < End;
+    internal bool IsOpen(long now) => Cycle > 0 && (Cycle == 1 || now >= Begin) && now < End;
 }

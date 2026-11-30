@@ -77,14 +77,10 @@ namespace SssjServer.Game.Handlers;
 /// ⇒ **必须先推 pf 1026 再回包**，否则界面读到的是旧值（与 <c>docs/05</c> §22.2
 /// 「回包 handler 不收参数 ⇒ 数值必须靠推送先到」完全同型）。
 ///
-/// <para><b>7. ★ 头像框当前值存 protobuf、本次会话内不回推</b></para>
-/// <c>me.headframe</c> 是 <c>Game.Player</c> 的属性，<c>set_headframe</c> 是 <b>private</b>
-/// 且 <b>0 个调用者</b>（<c>dump.cs:558077</c> 区段，RVA <c>0x1853600</c>）；
-/// 真正的赋值在 <c>Game.Player.Login</c> 内联直写 <c>+0x40</c>
-/// （<c>0x0185433C has_headframe</c> → <c>0x01854358 get_headframe</c> → <c>0x01854378 str w23, [x22, #0x40]</c>）
-/// ⇒ <b>它只在登录时从 <c>PlayerNtf.headframe</c> 更新</b>。
-/// 所以服务端持久化到 <see cref="Player.HeadFrame"/> 即可（下次登录生效），
-/// 本次会话内 <c>UI_User</c> 靠 70 的回包自己重绘（§3）。**这就是原厂行为，不是缺陷。**
+/// <para><b>7. 头像框先同步玩家数据，再重绘资料页</b></para>
+/// 登录时 <c>PlayerNtf.headframe</c> 初始化 <c>me.headframe</c>。会话内
+/// <c>PlayerDataNtf</c> 的类型 5 更新同一个字段，见 <see cref="PlayerProgress"/>。
+/// 命令 70 的裸数组只重绘当前资料页；须先推玩家数据，后续刷新才会读取同一个头像框。
 /// </summary>
 public sealed class DecorFeature : IGameFeature
 {
@@ -150,8 +146,7 @@ public sealed class DecorFeature : IGameFeature
     // ================================================================ 70 头像框
 
     /// <summary>
-    /// cmd 70 设置头像框。存 <see cref="Player.HeadFrame"/>（protobuf，下次登录随
-    /// <c>PlayerNtf.headframe</c> 下发，见类注释 §7），回**裸数组** <c>[id]</c>（§3）。
+    /// cmd 70 设置头像框。保存后先同步 <see cref="Player.HeadFrame"/>，再回裸数组 <c>[id]</c>。
     /// </summary>
     internal Task OnSetHeadFrame(ClientSession session, int cmd, JsonNode? param)
     {
@@ -165,23 +160,36 @@ public sealed class DecorFeature : IGameFeature
             return Task.CompletedTask;
         }
 
-        // ★ 头像框的「脱下」值是 1 不是 0（CardCommon.lua:1020），0 也放行（等价默认）。
-        if (id is not (0 or DecorTable.DefaultHeadFrame)
-            && !CheckOwned(player, DecorKind.HeadFrame, id, out string reason))
+        lock (player)
         {
-            Log.Warn($"[session {session.Id}] Player_SetHeadFrame(70) 拒绝 id={id}：{reason}");
-            Reply(session, cmd, Fail());
-            return Task.CompletedTask;
+            // 1 是客户端的默认框，旧存档也允许用 0 表示默认。
+            if (id is not (0 or DecorTable.DefaultHeadFrame)
+                && !CheckOwned(player, DecorKind.HeadFrame, id, out string reason))
+            {
+                Log.Warn($"[session {session.Id}] Player_SetHeadFrame(70) 拒绝 id={id}：{reason}");
+                Reply(session, cmd, Fail());
+                return Task.CompletedTask;
+            }
+
+            int before = player.HeadFrame;
+            player.HeadFrame = id;
+            try
+            {
+                _ctx.Store.SaveRequired(player);
+            }
+            catch (Exception ex)
+            {
+                player.HeadFrame = before;
+                Log.Warn($"[session {session.Id}] Player_SetHeadFrame(70) 保存失败：{ex.Message}");
+                Reply(session, cmd, Fail());
+                return Task.CompletedTask;
+            }
+
+            Log.Info($"[session {session.Id}] Player_SetHeadFrame(70) 头像框 {before} → {id}");
+
+            GameNotify.PushPlayerData(session, PlayerProgress.UpdateTypeHeadFrame, id);
+            Reply(session, cmd, new JsonArray { id });
         }
-
-        int before = player.HeadFrame;
-        player.HeadFrame = id;
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] Player_SetHeadFrame(70) 头像框 {before} → {id}");
-
-        // §3：成功回裸数组 [id]（客户端 #tbParam > 0 且读 tbParam[1]）
-        Reply(session, cmd, new JsonArray { id });
         return Task.CompletedTask;
     }
 
@@ -252,106 +260,48 @@ public sealed class DecorFeature : IGameFeature
     /// ★ 必须**先推 pf 1026 再回包**：客户端 <c>MainOrnament:UpdateOrnament()</c> 不收参数、
     /// 转头读任务值（§6）。
     /// </summary>
-    internal Task OnChangeDecorate(ClientSession session, int cmd, JsonNode? param)
+    internal Task OnChangeDecorate(ClientSession session,int cmd,JsonNode? param)
     {
-        if (session.Tag is not Player player) return Task.CompletedTask;
-
-        // ★★ JsonNode["key"] 对 JsonArray 会抛（AGENTS.md 的通用坑）⇒ 逐项判类型
-        var items = new List<(int Type, int Id)>();
-        if (param is JsonArray arr)
+        if(session.Tag is not Player player)return Task.CompletedTask;
+        lock(player)
         {
-            foreach (var node in arr)
+            var nodes=param is JsonArray array?array.ToArray():param is JsonObject?[param]:Array.Empty<JsonNode?>();
+            var items=new List<(int Type,int Id)>();
+            foreach(var node in nodes)
             {
-                if (node is not JsonObject o) continue;
-                items.Add((ReadInt(o["type"]), ReadInt(o["id"])));
+                if(node is not JsonObject o){Reply(session,cmd,Fail());return Task.CompletedTask;}
+                int type=ReadInt(o["type"],-1),id=ReadInt(o["id"],-1);
+                if(id<0||type is not (1 or 2)||id>0&&(_ctx.Rewards.Collections!.Get("theme",id) is not {} e||!_ctx.Rewards.Collections.Owned(player,e,DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+                {Reply(session,cmd,Fail());return Task.CompletedTask;}
+                items.Add((type,id));
             }
+            if(items.Count==0){Reply(session,cmd,Fail());return Task.CompletedTask;}
+            if(!SaveCollectionSelection(session,player,()=>{foreach(var item in items)player.SetTask(87,item.Type==1?0:1000,item.Type==1?item.Id:item.Id>0?1:0);}))
+            {Reply(session,cmd,Fail());return Task.CompletedTask;}
+            Reply(session,cmd,new JsonObject());return Task.CompletedTask;
         }
-        else if (param is JsonObject single)
-        {
-            items.Add((ReadInt(single["type"]), ReadInt(single["id"])));
-        }
-
-        if (items.Count == 0)
-        {
-            Log.Warn($"[session {session.Id}] ChangeDecorate(95) 参数非法：{param?.ToJsonString()}");
-            Reply(session, cmd, Fail());
-            return Task.CompletedTask;
-        }
-
-        var changed = new List<KeyValuePair<uint, int>>();
-        var parts = new List<string>();
-
-        foreach (var (type, id) in items)
-        {
-            switch (type)
-            {
-                // type 1 = 换主题：写偏移 0（MainOrnament.lua:112）
-                case 1:
-                    if (id > 0 && !OwnsTheme(player, id))
-                    {
-                        Log.Warn($"[session {session.Id}] ChangeDecorate(95) 拒绝主题 {id}：未拥有");
-                        Reply(session, cmd, Fail());
-                        return Task.CompletedTask;
-                    }
-                    player.SetTask(OrnamentGroup, OrnamentCurrentTheme, id);
-                    changed.Add(new(Player.ComposeTaskId(OrnamentGroup, OrnamentCurrentTheme), id));
-                    parts.Add($"主题={id}");
-                    break;
-
-                // type 2 = 装饰开关：客户端传「显示就填主题 id、隐藏填 0」（UI_MainThemeTip.lua:202..205）
-                case 2:
-                    int flag = id > 0 ? 1 : 0;
-                    player.SetTask(OrnamentGroup, OrnamentShowDecorate, flag);
-                    changed.Add(new(Player.ComposeTaskId(OrnamentGroup, OrnamentShowDecorate), flag));
-                    parts.Add($"装饰={(flag > 0 ? "显示" : "隐藏")}");
-                    break;
-
-                default:
-                    Log.Warn($"[session {session.Id}] ChangeDecorate(95) 忽略未知 type={type} id={id}");
-                    break;
-            }
-        }
-
-        _ctx.Store.Save(player);
-        Log.Info($"[session {session.Id}] ChangeDecorate(95) {string.Join(" ", parts)}");
-
-        // §6：先推任务值，再回包
-        GameNotify.PushTaskValues(session, changed);
-        Reply(session, cmd, new JsonObject());
-        return Task.CompletedTask;
     }
 
-    // ================================================================ 96 主城背景
-
-    /// <summary>
-    /// cmd 96 修改主城主题背景。上行是对象 <c>{id = N}</c>（类注释 §5）；
-    /// 存任务值偏移 2000（<c>MainOrnament.lua:175</c>）。同样**先推后回**（§6）。
-    /// </summary>
-    internal Task OnChangeBackground(ClientSession session, int cmd, JsonNode? param)
+    internal Task OnChangeBackground(ClientSession session,int cmd,JsonNode? param)
     {
-        if (session.Tag is not Player player) return Task.CompletedTask;
-
-        // 上行是 {id=N}；也容忍裸标量（防御性，与 §1 那批保持一致的宽容度）
-        int id = param is JsonObject o ? ReadInt(o["id"], -1) : ReadScalarId(param);
-        if (id < 0)
+        if(session.Tag is not Player player)return Task.CompletedTask;
+        lock(player)
         {
-            Log.Warn($"[session {session.Id}] ChangeBackground(96) 参数非法：{param?.ToJsonString()}");
-            Reply(session, cmd, Fail());
-            return Task.CompletedTask;
+            int id=param is JsonObject o?ReadInt(o["id"],-1):ReadScalarId(param);
+            if(id<0||id>0&&(_ctx.Rewards.Collections!.Get("background",id) is not {} e||!_ctx.Rewards.Collections.Owned(player,e,DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+            {Reply(session,cmd,Fail());return Task.CompletedTask;}
+            if(!SaveCollectionSelection(session,player,()=>player.SetTask(87,2000,id)))
+            {Reply(session,cmd,Fail());return Task.CompletedTask;}
+            Reply(session,cmd,new JsonObject());return Task.CompletedTask;
         }
+    }
 
-        int before = player.GetTask(OrnamentGroup, OrnamentCurrentBg);
-        player.SetTask(OrnamentGroup, OrnamentCurrentBg, id);
-        _ctx.Store.Save(player);
-
-        Log.Info($"[session {session.Id}] ChangeBackground(96) 背景 {before} → {id}");
-
-        GameNotify.PushTaskValues(session, new[]
-        {
-            new KeyValuePair<uint, int>(Player.ComposeTaskId(OrnamentGroup, OrnamentCurrentBg), id),
-        });
-        Reply(session, cmd, new JsonObject());
-        return Task.CompletedTask;
+    private bool SaveCollectionSelection(ClientSession session,Player player,Action change)
+    {
+        var tasks=new Dictionary<uint,int>(player.Tasks);
+        try{using var tx=new ActivityMutation(player);change();_ctx.Store.SaveRequired(player);tx.Commit();}
+        catch(Exception ex){Log.Warn("[collection-selection] rolled back: "+ex.Message);return false;}
+        GameNotify.PushTaskValues(session,player.Tasks.Where(t=>!tasks.TryGetValue(t.Key,out int old)||old!=t.Value));return true;
     }
 
     // ================================================================ 公共

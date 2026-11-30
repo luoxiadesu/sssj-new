@@ -441,6 +441,17 @@ public sealed class MailFeature : IGameFeature
     public void SendMail(ClientSession? session, Player player, string title, string sender,
                          string content, IEnumerable<int[]>? items = null, long expirySeconds = MailOutSeconds)
     {
+        var m = AddMail(player, title, sender, content, items, expirySeconds);
+        _ctx?.Store.Save(player);
+
+        Log.Info($"[mail] 新邮件 id={m.Id} → {player.Name}：《{m.Title}》" +
+                 $"（发件人 {m.Sender}、附件 {m.Items.Count} 项）");
+        if (session is not null) PushMail(session, m);
+    }
+
+    internal static MailEntry AddMail(Player player, string title, string sender,
+        string content, IEnumerable<int[]>? items = null, long expirySeconds = MailOutSeconds)
+    {
         var mails = Load(player);
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var m = new MailEntry
@@ -457,14 +468,11 @@ public sealed class MailFeature : IGameFeature
         };
         mails.Add(m);
         Save(player, mails);
-        _ctx?.Store.Save(player);
-
-        Log.Info($"[mail] 新邮件 id={m.Id} → {player.Name}：《{m.Title}》" +
-                 $"（发件人 {m.Sender}、附件 {m.Items.Count} 项）");
-
-        if (session is not null)
-            session.Push(GamePf.AddMailNtf, new AddMailNtf { Mail = BuildMailInfo(m) });
+        return m;
     }
+
+    internal static void PushMail(ClientSession session, MailEntry mail)
+        => session.Push(GamePf.AddMailNtf, new AddMailNtf { Mail = BuildMailInfo(mail) });
 
     /// <summary>下一个可用邮件 id（玩家内自增，从 1 起）。</summary>
     internal static int NextId(List<MailEntry> mails)

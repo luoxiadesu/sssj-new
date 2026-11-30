@@ -14,7 +14,7 @@ public sealed record CoopAuthenticatedInput(ulong RoomId, ulong RoleId, byte Ind
 /// Ephemeral transport reservations supplied by a trusted lobby/backend. No player files, rewards, battle results or simulation.
 /// Loading is released explicitly only after the future simulation backend has prepared the scene.
 /// </summary>
-public sealed class CoopTransportRooms
+public sealed partial class CoopTransportRooms
 {
     private sealed class Peer(CoopTransportTicket ticket)
     {
@@ -22,6 +22,7 @@ public sealed class CoopTransportRooms
         public string? Binding;
         public bool Ready, Loaded, Interrupted;
         public readonly Dictionary<byte, uint> InputVersions = new();
+        public readonly Dictionary<int, uint> SentVersions = new(), AcknowledgedVersions = new();
     }
     private sealed class Room(ulong id, uint map, DateTimeOffset expires, Peer[] peers)
     {
@@ -31,6 +32,8 @@ public sealed class CoopTransportRooms
         public readonly Peer[] Peers = peers;
         public bool LoadingPermitted;
         public readonly Queue<CoopAuthenticatedInput> Inputs = new();
+        public readonly CoopStateSnapshots States = new();
+        public CoopSkillAdmission? SkillAdmission;
     }
     private readonly object _sync = new();
     private readonly Dictionary<ulong, Room> _rooms = new();
@@ -93,6 +96,42 @@ public sealed class CoopTransportRooms
         }
     }
 
+    /// <summary>Called only by a trusted simulation backend, never from Handle or the game client.</summary>
+    public void PublishState(ulong roomId, CoopStatusPacket state)
+    {
+        lock (_sync)
+        {
+            Sweep();
+            if (!_rooms.TryGetValue(roomId, out var room) || Phase(room) != CoopLoadingPhase.Loaded)
+                throw new InvalidOperationException("Cooperative room is not loaded");
+            MaintainState(room);
+            room.States.Publish(state, _clock());
+        }
+    }
+
+    /// <summary>Returns unacknowledged fields, including resends after datagram loss. No automatic simulation.</summary>
+    public IReadOnlyList<CoopDelivery> PendingState(ulong roomId)
+    {
+        lock (_sync)
+        {
+            Sweep();
+            if (!_rooms.TryGetValue(roomId, out var room) || Phase(room) != CoopLoadingPhase.Loaded)
+                return Array.Empty<CoopDelivery>();
+            try { MaintainState(room); }
+            catch (CoopSkillHistoryExpiredException) { return Array.Empty<CoopDelivery>(); }
+            var result = new List<CoopDelivery>();
+            foreach (var peer in room.Peers)
+                foreach (var state in room.States.Pending(peer.AcknowledgedVersions))
+                {
+                    // Subject 0 is the trusted server; the status body identifies the target entity.
+                    result.Add(new(peer.Binding!, CoopFrameCodec.Encode(new(0, 0,
+                        new[] { new CoopCommand(28, state.Encode()) }), CoopFrameDirection.ServerToClient)));
+                    peer.SentVersions[state.StatusId] = state.Fields.Max(f => f.Version);
+                }
+            return result;
+        }
+    }
+
     /// <summary>Validates the WHOLE decoded frame before binding or changing any peer state.</summary>
     public bool Handle(CoopFrame frame, string destination, out IReadOnlyList<CoopDelivery> deliveries)
     {
@@ -108,6 +147,7 @@ public sealed class CoopTransportRooms
                 || _bindings.TryGetValue(destination, out var bound) && bound != peer) return false;
             bool willReady = peer.Ready, willLoad = peer.Loaded;
             var statuses = new List<CoopStatusPacket>();
+            var acknowledgements = new Dictionary<int, uint>(peer.AcknowledgedVersions);
             try
             {
                 foreach (var command in frame.Commands)
@@ -125,8 +165,13 @@ public sealed class CoopTransportRooms
                             if (body.IsEmpty || body[0] > 254 || body.Length != 1 + 8 * body[0]) return false;
                             var versionIds = new HashSet<int>();
                             for (int i = 0; i < body[0]; i++)
-                                if (!versionIds.Add(BinaryPrimitives.ReadInt32LittleEndian(body[(1+8*i)..]))) return false;
-                            // Shape is verified. No state snapshots exist yet to acknowledge.
+                            {
+                                int id = BinaryPrimitives.ReadInt32LittleEndian(body[(1+8*i)..]);
+                                uint version = BinaryPrimitives.ReadUInt32LittleEndian(body[(5+8*i)..]);
+                                if (!versionIds.Add(id) || !peer.SentVersions.TryGetValue(id, out uint sent) || version > sent)
+                                    return false;
+                                acknowledgements[id] = Math.Max(acknowledgements.GetValueOrDefault(id), version);
+                            }
                             break;
                         case 28:
                             var status = CoopStatusPacket.Decode(body);
@@ -149,9 +194,24 @@ public sealed class CoopTransportRooms
                     foreach (var field in changed) versions[field.Id] = field.Version;
                     if (changed.Length > 0) pending.Add(status with { Fields = Array.AsReadOnly(changed) });
                 }
+            var admission = room.SkillAdmission?.Copy();
+            if (admission is not null)
+            {
+                try
+                {
+                    foreach (var status in pending)
+                        if (!admission.Admit(room.Id, peer.Ticket.RoleId, peer.Ticket.Index, status)) return false;
+                }
+                catch (InvalidDataException) { return false; }
+                pending = pending.Select(s => s with { Fields = Array.AsReadOnly(s.Fields.Where(f => f.Id != 7).ToArray()) })
+                    .Where(s => s.Fields.Count > 0).ToList();
+            }
             if (pending.Count > MaxPendingInputs - room.Inputs.Count) return false;
             if (peer.Binding is null) { peer.Binding = destination; _bindings.Add(destination, peer); }
             peer.Ready = willReady; peer.Loaded = willLoad;
+            room.SkillAdmission = admission;
+            peer.AcknowledgedVersions.Clear();
+            foreach (var entry in acknowledgements) peer.AcknowledgedVersions.Add(entry.Key, entry.Value);
             peer.InputVersions.Clear(); foreach (var entry in versions) peer.InputVersions.Add(entry.Key, entry.Value);
             foreach (var status in pending) room.Inputs.Enqueue(new(room.Id, peer.Ticket.RoleId, peer.Ticket.Index, status));
             var responses = new List<CoopDelivery>();
@@ -178,6 +238,20 @@ public sealed class CoopTransportRooms
         }
     }
 
+    private void MaintainState(Room room)
+    {
+        var confirmed = room.Peers.SelectMany(p => p.AcknowledgedVersions.Keys).Distinct()
+            .ToDictionary(id => id, id => room.Peers.Min(p => p.AcknowledgedVersions.GetValueOrDefault(id)));
+        try { room.States.Maintain(confirmed, _clock()); }
+        catch (CoopSkillHistoryExpiredException)
+        {
+            foreach (var peer in room.Peers) peer.Interrupted = true;
+            room.Inputs.Clear();
+            room.SkillAdmission?.Clear();
+            throw;
+        }
+    }
+
     public bool HasBinding(string destination)
     { lock (_sync) { Sweep(); return _bindings.ContainsKey(destination); } }
 
@@ -189,7 +263,7 @@ public sealed class CoopTransportRooms
             if (!_bindings.Remove(destination, out var peer)) return;
             peer.Binding = null; peer.Interrupted = true; peer.Ready = false; peer.Loaded = false;
             _codes.Remove(peer.Ticket.Code);
-            if (_rooms.TryGetValue(peer.Ticket.RoomId, out var room)) room.Inputs.Clear();
+            if (_rooms.TryGetValue(peer.Ticket.RoomId, out var room)) { room.Inputs.Clear(); room.SkillAdmission?.Clear(); }
         }
     }
 
@@ -207,7 +281,13 @@ public sealed class CoopTransportRooms
     }
 
     public void CloseAll() { lock (_sync) foreach (ulong id in _rooms.Keys.ToArray()) Revoke(id); }
-    private void Sweep() { foreach (var room in _rooms.Values.Where(r => r.Expires <= _clock()).ToArray()) Revoke(room.Id); }
+    private void Sweep()
+    {
+        foreach (var room in _rooms.Values.Where(r => r.Expires <= _clock()).ToArray()) Revoke(room.Id);
+        foreach (var room in _rooms.Values.Where(r => Phase(r) == CoopLoadingPhase.Loaded))
+            try { MaintainState(room); }
+            catch (CoopSkillHistoryExpiredException) { /* Fail closed; Snapshot exposes Interrupted. */ }
+    }
     private static byte[] UInt(uint value) { var body = new byte[4]; BinaryPrimitives.WriteUInt32LittleEndian(body, value); return body; }
     private static CoopDelivery Delivery(Peer peer, byte type, byte[] body) => new(peer.Binding!,
         CoopFrameCodec.Encode(new(0, 0, new[] { new CoopCommand(type, body, peer.Ticket.Index) }), CoopFrameDirection.ServerToClient));

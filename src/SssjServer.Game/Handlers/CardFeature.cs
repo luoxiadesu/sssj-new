@@ -533,7 +533,7 @@ public sealed class CardFeature : IGameFeature
         var step = row.Steps[next - 1];
 
         // ---- 校验消耗 ----
-        if (step.CurrencyCount > 0 && player.GetMoney(step.CurrencyId) < step.CurrencyCount)
+        if (step.CurrencyCount > 0 && ShopFeature.PoolValue(player, step.CurrencyId) < step.CurrencyCount)
         {
             Log.Warn($"[session {session.Id}] Card_Break(6) 货币不足：" +
                      $"需要 {step.CurrencyId}×{step.CurrencyCount}，持有 {player.GetMoney(step.CurrencyId)}，不回包");
@@ -553,18 +553,27 @@ public sealed class CardFeature : IGameFeature
         // ---- 扣消耗 + 提升突破等级 ----
         var changed = new List<Item>();
         var removed = new List<Item>();
-        foreach (var need in step.Items)
-            ConsumeByTemplate(player, (uint)need.G, (uint)need.D, (uint)need.P, (uint)need.L,
-                              need.N, changed, removed);
-
-        if (step.CurrencyCount > 0)
-            player.AddMoney(step.CurrencyId, -step.CurrencyCount);
-
-        target.BreakLevel = (uint)next;
-        if (!changed.Contains(target))
-            changed.Add(target);
-
-        _ctx?.Store.Save(player);
+        var changedMoney = new List<int>();
+        using (var mutation = new ActivityMutation(player))
+        {
+            try
+            {
+                foreach (var need in step.Items)
+                    ConsumeByTemplate(player, (uint)need.G, (uint)need.D, (uint)need.P, (uint)need.L,
+                                      need.N, changed, removed);
+                if (!ShopFeature.TrySpendMoney(player, step.CurrencyId, step.CurrencyCount, changedMoney))
+                    return Task.CompletedTask;
+                target.BreakLevel = (uint)next;
+                if (!changed.Contains(target)) changed.Add(target);
+                _ctx?.Store.SaveRequired(player);
+                mutation.Commit();
+            }
+            catch (Exception e)
+            {
+                Log.Warn($"角色卡突破保存失败，已撤销扣费与材料消耗：{e.Message}");
+                return Task.CompletedTask;
+            }
+        }
 
         int newMax = _cards.MaxLevelFor(breakType, next);
         Log.Info($"[session {session.Id}] 角色卡突破 guid={guid}：" +
@@ -576,8 +585,7 @@ public sealed class CardFeature : IGameFeature
         if (removed.Count > 0)
             GameNotify.PushItemsRemoved(session, removed);
         GameNotify.PushItems(session, changed);
-        if (step.CurrencyCount > 0)
-            GameNotify.PushMoney(session, player, step.CurrencyId);
+        GameNotify.PushMoney(session, player, changedMoney);
 
         // ★★ 突破族：成功必须带 ok（客户端 `if tbParam and tbParam.ok then`，LuaCall.lua:642）
         // ★ 用 JSON bool 而不是 1：Lua 侧是**纯真值判断**，两者等效；
@@ -728,6 +736,7 @@ public sealed class CardFeature : IGameFeature
         }
 
         // ---- 扣消耗 + 提升改造次数 ----
+        using var mutation = new ActivityMutation(player);
         var changed = new List<Item>();
         var removed = new List<Item>();
         foreach (var need in cost.Items)
@@ -738,11 +747,23 @@ public sealed class CardFeature : IGameFeature
             player.AddMoney(cost.CurrencyId, -cost.CurrencyCount);
 
         target.RefitNum = (uint)next;
-        var refitCollection = CardRefitCollection.Mark(player, target, _cards, _templates);
+        var taskChanges = new List<KeyValuePair<uint, int>>();
+        if (CardRefitCollection.Mark(player, target, _cards, _templates) is { } collection)
+            taskChanges.Add(collection);
+        CardSynchronization.RecordRefit(player, _ctx!.Missions, taskChanges);
         if (!changed.Contains(target))
             changed.Add(target);
 
-        _ctx?.Store.Save(player);
+        try
+        {
+            _ctx.Store.SaveRequired(player);
+            mutation.Commit();
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"[card-refit] Failed to save refit: {ex.Message}");
+            return Task.CompletedTask;
+        }
 
         Log.Info($"[session {session.Id}] 角色卡改造 guid={guid}：第 {next} 档"
                + $"（上限 {row.MaxRefit}）；同步率 {target.SyncRate}/{step.NeedSync}；"
@@ -756,7 +777,7 @@ public sealed class CardFeature : IGameFeature
         if (cost.CurrencyCount > 0)
             GameNotify.PushMoney(session, player, cost.CurrencyId);
 
-        if (refitCollection is { } task) GameNotify.PushTaskValues(session, new[] { task });
+        if (taskChanges.Count > 0) GameNotify.PushTaskValues(session, taskChanges);
 
         // ★ 与突破同族：成功必须带 ok
         _ctx?.LuaCalls.CallClient(session, RefitCmd, new JsonObject { ["ok"] = true });
@@ -785,14 +806,11 @@ public sealed class CardFeature : IGameFeature
     private int AttributeOf(Item item)
         => _templates.Get(item.Genre, item.Detail, item.Particular, item.Level)?.AttributeType ?? 0;
 
-    /// <summary>
-    /// 卡的突破类型 <c>= WeaponType * 10 + Rarity</c>（269/269 程序化验证，
-    /// 见 <see cref="CardTable.BreakTypeOf"/>）。模板查不到时返回 0（⇒ 不可突破）。
-    /// </summary>
+    /// <summary>与客户端一致，读取卡模板的 BreakType，不按武器类型推算。</summary>
     private int BreakTypeOf(Item item)
     {
         var tpl = _templates.Get(item.Genre, item.Detail, item.Particular, item.Level);
-        return tpl is null ? 0 : CardTable.BreakTypeOf(tpl.WeaponType, tpl.Rarity);
+        return tpl is null ? 0 : tpl.BreakType;
     }
 
     /// <summary>经验道具单个提供的经验 = <c>ItemList.ExtParam1</c>（<c>GetEnhanceCardExp</c>）。</summary>

@@ -269,7 +269,7 @@ public sealed class PhoneMsgTable
     public static int AwardExpAt(int[] awards, int selectId)
         => selectId >= 1 && selectId <= awards.Length ? awards[selectId - 1] : 0;
 
-    public static PhoneMsgTable Load(string settingDir)
+    public static PhoneMsgTable Load(string settingDir, bool includePhoneIntro = false)
     {
         var table = new PhoneMsgTable();
 
@@ -340,6 +340,29 @@ public sealed class PhoneMsgTable
                         ? ls
                         : (IReadOnlyList<LetterLine>)Array.Empty<LetterLine>(),
                 };
+            }
+        }
+
+        if (includePhoneIntro && !table._letters.ContainsKey(10001))
+        {
+            // The client loads both generations of the letter table; this tutorial is in the old one.
+            var legacy = SettingTable.Load(Path.Combine(settingDir, "LetterInfo.txt"));
+            var row = legacy?.Rows.FirstOrDefault(r => legacy.Int(r, "ID") == 10001);
+            if (legacy is not null && row is not null && legacy.Int(row, "NpcId") == 7 &&
+                legacy.Str(row, "InfoType") == "0;1")
+            {
+                string[] lines = legacy.Str(row, "Info1").Split(';', StringSplitOptions.RemoveEmptyEntries);
+                if (lines.Length == 2)
+                    table._letters[10001] = new LetterTopic
+                    {
+                        Id = 10001, NpcId = 7, LineCount = 2,
+                        AwardExp = ParseCommaInts(legacy.Str(row, "AwardInfo")),
+                        Index = legacy.Int(row, "Index"),
+                        Lines = [
+                            new LetterLine { InfoType = 0, Info = [lines[0]] },
+                            new LetterLine { InfoType = 1, Info = [lines[1]], InfoFlag = 2 },
+                        ],
+                    };
             }
         }
 

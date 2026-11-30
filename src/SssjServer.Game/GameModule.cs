@@ -111,6 +111,7 @@ public sealed class GameModule
         // GM 全解锁用它跳过并清理会画成问号的道具，见 MissingIconTable 的取证注释。
         _missingIcons = MissingIconTable.Load(settingDir);
         _rewards = new RewardService(_itemTemplates);
+        _rewards.Collections = CollectionUnlockTable.Load(settingDir,_itemTemplates);
         // ★★★ ItemBoxInfo.txt：礼包（ClassName = IBGiftAuto）的箱内内容。
         // 挂上它之后 RewardService 会把礼包**就地展开**成箱内 Fix 物品，
         // 而不是把礼包本体塞进背包 —— 这是「十面妆造买了皮肤却什么都没得到」的修法
@@ -214,7 +215,12 @@ public sealed class GameModule
         // ② 通关结算被 LuaCall.DoSettle(252) 包了一层（GameManager.SendInfoToServer）
         _chapterHandler = new ChapterHandler(_store, luaCalls, _chapters, _options.SpendVigour, _rewards,
             cafe: CafeTable.Load(Path.GetFullPath(_options.SettingDirectory)),
-            girlLove: GirlLoveTable.Load(Path.GetFullPath(_options.SettingDirectory)), playerExp: _playerExp, cards: CardTable.Load(Path.GetFullPath(_options.SettingDirectory)), cardTemplates: _characterCards, missions: _missions, pledge: PledgeTable.Load(Path.GetFullPath(_options.SettingDirectory)));
+            girlLove: GirlLoveTable.Load(Path.GetFullPath(_options.SettingDirectory)), playerExp: _playerExp, cards: CardTable.Load(Path.GetFullPath(_options.SettingDirectory)), cardTemplates: _characterCards, missions: _missions, pledge: PledgeTable.Load(Path.GetFullPath(_options.SettingDirectory)), settingDirectory: Path.GetFullPath(_options.SettingDirectory))
+        {
+            UpdatePhoneAfterChapterOneFive = _store.IsPhone
+                ? (session, player) => FindFeature<PhoneMsgFeature>()?.RefreshIncoming(session, player)
+                : null,
+        };
         luaCalls.MapFunction(ChapterHandler.Function, _chapterHandler.OnScriptCall);
 
         // ---- 编队保存：出击流程的第一道服务器闸门（UI_Formation:ApplySave 等回包）----
@@ -230,7 +236,10 @@ public sealed class GameModule
             var innerParam = envelope["tbParam"];
             string? name = innerCmd?.GetValueKind() == JsonValueKind.String ? innerCmd.GetValue<string>() : null;
 
-            if (innerCmd is JsonValue numeric && numeric.TryGetValue<int>(out int settlementCmd) && settlementCmd is 51 or 52 or 55 or 56)
+            if (innerCmd is JsonValue numeric && numeric.TryGetValue<int>(out int settlementCmd) &&
+                settlementCmd is 51 or 52 or 55 or 56 or VanguardFeature.FightEndCmd
+                    or MercenaryFeature.CmdPassTower or MercenaryFeature.CmdFailTower
+                    or WarChessActReplay.PassCmd or WarChessActReplay.FailCmd)
                 return luaCalls.DispatchSettlementAsync(session, settlementCmd, innerParam);
 
             if (string.Equals(name, ChapterHandler.Function, StringComparison.Ordinal))
@@ -272,7 +281,17 @@ public sealed class GameModule
 
         Log.Info($"[session {session.Id}] VerifyReq platform={req.Platform} account={req.Account}");
 
-        var player = _world.GetOrCreatePlayer(req.Account);
+        string account = _store.ResolvePhoneAccount(req.Account);
+        if (!_store.CanUsePhoneAccount(account))
+        {
+            session.Send(GamePf.Verify, packet.Serial, new VerifyRsp
+            {
+                Retid = 10208, Roleid = 0, Aid = _options.Aid, Sid = _options.Sid,
+                Account = req.Account, Optime = DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ClientKey = "",
+            });
+            return Task.CompletedTask;
+        }
+        var player = _world.GetOrCreatePlayer(account);
         string clientKey = NewClientKey();
 
         var rsp = new VerifyRsp
@@ -300,8 +319,18 @@ public sealed class GameModule
         if (req is null)
             return Task.CompletedTask;
 
-        var player = _world.Login(session, req.Account);
+        string account = _store.ResolvePhoneAccount(req.Account);
+        if (!_store.CanUsePhoneAccount(account))
+        {
+            session.Send(GamePf.LoginRsp, packet.Serial, new LoginRsp
+                { Retid = 10208, Optime = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
+            return Task.CompletedTask;
+        }
+        var player = _world.Login(session, account);
         Log.Info($"[session {session.Id}] LoginReq account={req.Account} roleid={player.Roleid}");
+
+        if (_store.IsPhone)
+            PhoneNewSaveRecovery.Prepare(player, _store, _rewards, _characterCards);
 
         // ⓪ 功能域的「数据准备」钩子（ctx.OnPlayerPrepare 注册）——★ 必须在 1005 之前。
         //    这里改的是「登录时本来就会全量下发的那部分数据」（货币/背包/关卡/任务值/少女），
@@ -322,6 +351,8 @@ public sealed class GameModule
                 }
             }
         }
+
+        ChapterStarAwards.Restore(_chapters, player);
 
         // Completed-tutorial saves with a persisted name must not re-enter initial naming.
         if (player.GetTask(1, 15) >= 6 && player.GetTask(1, 14) == 0 &&

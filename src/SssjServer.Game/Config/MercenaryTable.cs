@@ -2,34 +2,11 @@ using SssjServer.Core;
 
 namespace SssjServer.Game.Config;
 
-/// <summary>
-/// 佣兵赌注（新爬塔）活动的配置。取证 `extracted/lua/MercenaryLogic.lua`、台账 `docs/05` §31。
-///
-/// <para><b>0. ★★★ 档期是<u>算</u>出来的，不能靠本地快照的表行数判断</b></para>
-/// `MercenaryTower.txt` 的每一行只有 <c>WeekId</c>，**没有时间列**；
-/// 时间由 `MercenaryLogic.lua:95..99` 现算：
-/// <code>
-/// ClearTime = FirstClearTime + (WeekId - 1) * 一周
-/// BeginTime = max(ClearTime - 一周, MercenaryTotal.BeginTime)
-/// </code>
-/// 而 `GetCurTowerConfig`（`:284..292`）遍历全表找
-/// <c>BeginTime &lt;= now &lt; ClearTime</c> 的那一周。
-///
-/// <para><b>★★★ 本地快照只有 WeekId 1..102，设备上有 891 个 —— 血泪教训</b></para>
-/// 本轮先按本地快照的 102 行算出「档期在 2022-04 全部结束 ⇒ 佣兵是死内容」，
-/// 而真机实测 <c>towerCount=891</c>、<c>lastWeek ClearTime</c> 落在 **2037-05**、
-/// <c>GetCurTowerConfig</c> **非 nil**、服务端**确实收到了 320**。
-/// ⇒ **`extracted/setting/` 的快照可能比设备上的表少行**，
-/// 「按本地表行数推断档期」会得出完全相反的结论。
-/// ⇒ 因此本实现**不依赖表行数**：直接用公式从当前时间**反解** WeekId
-/// （<see cref="CurrentWeekId"/>），这样无论表有几行都对。
-///
-/// <para><b>1. 表头行数（全部来自客户端自己的 <c>LoadTabFile</c> 第 2 实参）</b></para>
-/// <c>MercenaryTotal.txt</c> / <c>MercenaryTower.txt</c> / <c>MercenaryBuff.txt</c> /
-/// <c>MercenaryBuffIcon.txt</c> / <c>MercenaryFate.txt</c> / <c>MercenaryLevel.txt</c> 都是 **3**
-/// （`MercenaryLogic.lua:59/86/111/129/143/190`）；
-/// ★ 只有 <c>CardOffset.txt</c> 是 **2**（`:160`）—— 本域暂不用它。
-/// </summary>
+/// <summary>佣兵赌注的周排期、节点和奖励配置。</summary>
+/// <remarks>
+/// 以北京时间计算每个 WeekId 的起止时间。手机导入的 setting.u 与后端部署表均含 891 周，
+/// 当前周缺少节点时复用最近的已配置路线，周标识仍按实际周历计算。
+/// </remarks>
 public sealed class MercenaryTable
 {
     /// <summary>佣兵活动的任务值 group（`MercenaryLogic.lua:4` <c>Group = 64</c>）。</summary>
@@ -83,6 +60,24 @@ public sealed class MercenaryTable
     public const int StepSettlement = 4;
 
     private const long OneWeek = 7L * 24 * 3600;
+    private static readonly TimeSpan BeijingOffset = TimeSpan.FromHours(8);
+    private readonly Dictionary<int, int> _scoreBonus = new();
+    private readonly Dictionary<int, (int Buff, bool Debuff)[]> _fateOptions = new();
+
+    internal (int Buff, bool Debuff) FateOption(int fate, int choice) =>
+        _fateOptions.TryGetValue(fate, out var options) && choice > 0 && choice <= options.Length
+            ? options[choice - 1] : default;
+
+    internal int ScoreBonusOf(int buffId) => _scoreBonus.GetValueOrDefault(buffId);
+    internal IReadOnlyList<int> LevelsInWeek(int weekId)
+    {
+        if (weekId <= 0 || _weekLevels.Count == 0) return Array.Empty<int>();
+        if (_weekLevels.TryGetValue(weekId, out var levels)) return levels;
+
+        // Reuse an archived route without reusing its saved week ID or rewards.
+        int fallback = _weekLevels.Keys.Where(id => id <= weekId).DefaultIfEmpty(_weekLevels.Keys.Min()).Max();
+        return _weekLevels[fallback];
+    }
 
     private MercenaryTable() { }
 
@@ -104,7 +99,7 @@ public sealed class MercenaryTable
     /// <summary>佣兵商店 id（<c>ShopId</c>，实测 20009）。</summary>
     public int ShopId { get; private set; }
 
-    /// <summary>本地快照里有配置的 WeekId 集合（★ 只用于日志/测试，**判定档期不靠它**）。</summary>
+    /// <summary>本地归档中实际配置的周标识。</summary>
     public IReadOnlyCollection<int> KnownWeekIds => _weekIds;
 
     private readonly HashSet<int> _weekIds = new();
@@ -116,11 +111,27 @@ public sealed class MercenaryTable
         t.LoadTotal(Path.Combine(settingDir, "MercenaryTotal.txt"));
         t.LoadTower(Path.Combine(settingDir, "MercenaryTower.txt"));
         t.LoadLevels(Path.Combine(settingDir, "MercenaryLevel.txt"));
+        var buffs = SettingTable.Load(Path.Combine(settingDir, "MercenaryBuff.txt"));
+        if (buffs is not null)
+            foreach (var row in buffs.Rows)
+                if (buffs.Int(row, "BuffId") is > 0 and var id)
+                    t._scoreBonus[id] = buffs.Int(row, "MoneyAddition");
+
+        var fates = SettingTable.Load(Path.Combine(settingDir, "MercenaryFate.txt"));
+        if (fates is not null)
+            foreach (var row in fates.Rows)
+            {
+                int id = fates.Int(row, "Id");
+                if (id <= 0) continue;
+                t._fateOptions[id] = new[] { (fates.Int(row, "BuffId"), false), (fates.Int(row, "DebuffId"), true) }
+                    .Concat(ParseIds(fates.Str(row, "OtherBuffIds")).Select(buff => (buff, false)))
+                    .Concat(ParseIds(fates.Str(row, "OtherDebuffIds")).Select(buff => (buff, true))).ToArray();
+            }
 
         int cur = t.CurrentWeekId(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         Log.Info($"[setting] 佣兵赌注配置：开始 {Fmt(t.BeginTime)}、首周结算 {Fmt(t.FirstClearTime)}、" +
                  $"每周 {t.WeekCount} 次、商店 {t.ShopId}、周奖励 {t.WeekRewards.Count} 项、" +
-                 $"本地快照 {t._weekIds.Count} 个 WeekId（★ 设备上可能更多，判档期用公式不用表）、" +
+                 $"已归档 {t._weekIds.Count} 周、" +
                  $"当前第 {cur} 周、关卡 {t._levels.Count} 关");
         return t;
     }
@@ -163,6 +174,7 @@ public sealed class MercenaryTable
                 FateId: table.Int(row, "FateId", 0),
                 MapId: table.Int(row, "MapId", 0),
                 PreCost: table.Int(row, "PreCost", 0),
+                BasicScore: table.Int(row, "BasicScore"),
                 // ★ 用本文件的 ParseRewards（只取 5 位）—— 实测佣兵这三列都是**纯 5 位**
                 //   （样例 `[7-8-1-4-1,15-20-1-1-10]`），没有主线那种第 6 位（等级/概率/权重）。
                 FirstAward: ParseRewards(table.Str(row, "FirstAward")),
@@ -200,16 +212,19 @@ public sealed class MercenaryTable
             return;
 
         // ★ 与 Lua 同源：begintime.wday（周日=1） → clearweek = 配置值 + 1
-        var begin = DateTimeOffset.FromUnixTimeSeconds(BeginTime).UtcDateTime;
+        var begin = DateTimeOffset.FromUnixTimeSeconds(BeginTime).ToOffset(BeijingOffset);
         int beginWeek = (int)begin.DayOfWeek + 1;      // Sunday=0 → 1
         int clearWeek = clearWeekday + 1;
         int spanDay = clearWeek - beginWeek;
         if (spanDay <= 0)
             spanDay += 7;
 
-        var atClock = new DateTime(begin.Year, begin.Month, begin.Day, hour, min, 0, DateTimeKind.Utc);
-        FirstClearTime = new DateTimeOffset(atClock).ToUnixTimeSeconds() + spanDay * 24L * 3600;
+        var atClock = new DateTimeOffset(begin.Year, begin.Month, begin.Day, hour, min, 0, BeijingOffset);
+        FirstClearTime = atClock.ToUnixTimeSeconds() + spanDay * 24L * 3600;
     }
+
+    private static IEnumerable<int> ParseIds(string text) => text.Trim().Trim('[', ']').Split(',')
+        .Select(part => int.TryParse(part, out int id) ? id : 0).Where(id => id > 0);
 
     private void LoadTower(string path)
     {
@@ -245,10 +260,10 @@ public sealed class MercenaryTable
     /// </summary>
     public int LevelIndexInWeek(int levelId, int weekId)
     {
-        if (!_weekLevels.TryGetValue(weekId, out var ids))
-            return 0;
-        int at = ids.IndexOf(levelId);
-        return at < 0 ? 0 : at + 1;
+        var levels = LevelsInWeek(weekId);
+        for (int index = 0; index < levels.Count; index++)
+            if (levels[index] == levelId) return index + 1;
+        return 0;
     }
 
     /// <summary>
@@ -277,24 +292,13 @@ public sealed class MercenaryTable
     public long ClearTimeOf(int weekId)
         => FirstClearTime <= 0 ? 0 : FirstClearTime + (weekId - 1) * OneWeek;
 
-    /// <summary>该周的开始时间（`:96..99`，不早于活动总开始时间）。</summary>
-    public long BeginTimeOf(int weekId)
-    {
-        long t = ClearTimeOf(weekId) - OneWeek;
-        return t < BeginTime ? BeginTime : t;
-    }
+    /// <summary>第一周从活动开始日零点起，之后各周从上一周结算时间起。</summary>
+    public long BeginTimeOf(int weekId) => weekId == 1 ? BeginTime : ClearTimeOf(weekId - 1);
 
-    /// <summary>
-    /// 当前时间落在第几周（<c>0</c> = 活动未开放 / 配置缺失）。
-    ///
-    /// ★★ **用公式反解，不遍历表** —— 理由见类注释 §0：本地快照可能比设备少行，
-    /// 遍历本地表会把「其实开着的周」判成 nil。
-    /// 反解式：<c>weekId = floor((now - FirstClearTime) / 一周) + 2</c>
-    /// （因为第 1 周的区间是 <c>[BeginTime, FirstClearTime)</c>）。
-    /// </summary>
+    /// <summary>按北京时间计算本地周数，档期开始前沿用第一周。</summary>
     public int CurrentWeekId(long nowUnix)
     {
-        if (FirstClearTime <= 0 || nowUnix < BeginTime)
+        if (FirstClearTime <= 0)
             return 0;
         if (nowUnix < FirstClearTime)
             return 1;
@@ -302,18 +306,17 @@ public sealed class MercenaryTable
         return (int)(delta / OneWeek) + 2;
     }
 
-    /// <summary>活动此刻是否开放（当前周 &gt; 0）。</summary>
-    public bool IsOpen(long nowUnix) => CurrentWeekId(nowUnix) > 0;
+    /// <summary>活动当前周在部署配置里存在可玩的路线。</summary>
+    public bool IsOpen(long nowUnix) => LevelsInWeek(CurrentWeekId(nowUnix)).Count > 0;
 
     private static long ParseDate(string text)
     {
         // 形如 20200427
         if (text.Length == 8 && int.TryParse(text, out _)
             && DateTime.TryParseExact(text, "yyyyMMdd", null,
-                   System.Globalization.DateTimeStyles.AssumeUniversal
-                   | System.Globalization.DateTimeStyles.AdjustToUniversal, out var d))
+                   System.Globalization.DateTimeStyles.None, out var d))
         {
-            return new DateTimeOffset(d, TimeSpan.Zero).ToUnixTimeSeconds();
+            return new DateTimeOffset(d, BeijingOffset).ToUnixTimeSeconds();
         }
         return 0;
     }
@@ -377,6 +380,7 @@ public sealed record MercenaryLevelRow(
     int FateId,
     int MapId,
     int PreCost,
+    int BasicScore,
     List<int[]> FirstAward,
     List<int[]> FixAward,
     List<int[]> RandomAward)
